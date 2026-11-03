@@ -302,6 +302,7 @@ public class NotificationMonitor extends NotificationListenerService {
         mMonitorHandler.removeCallbacks(mRetryDistanceUpdate);
         mMonitorHandler.removeCallbacks(mNextPreviewAlternator);
         stopEtaCycler();
+        stopNavDisplayWatchdog();
         if (mMapsForegroundWatcher != null) {
             mMapsForegroundWatcher.stop();
             mMapsForegroundWatcher = null;
@@ -497,6 +498,17 @@ public class NotificationMonitor extends NotificationListenerService {
             // navigation display mid-trip. Cleared only by the grace-period
             // session stop, never by a single failed parse.
             mIsNavigating = true;
+            startNavDisplayWatchdog();
+        }
+
+        if (!parseResult && notification != null
+                && GOOGLE_MAPS_NOTIFICATION_GROUP_NAVIGATION.equals(notification.getGroup())) {
+            // Startup/rerouting notifications carry no maneuver, so the parse
+            // fails, but the session is live: keep the display yielded and let
+            // the watchdog hold the last frame instead of handing the HUD
+            // back to the compass/clock until a parseable update arrives.
+            mIsNavigating = true;
+            startNavDisplayWatchdog();
         }
 
         if (!parseResult) {
@@ -531,6 +543,7 @@ public class NotificationMonitor extends NotificationListenerService {
                 && (notification.flags & Notification.FLAG_ONGOING_EVENT) != 0
                 && hasGuidance;
         if (mIsNavigating) {
+            startNavDisplayWatchdog();
             if (result.rerouting) {
                 handleRerouting();
             } else {
@@ -1032,6 +1045,7 @@ public class NotificationMonitor extends NotificationListenerService {
         mSuppressAutoStartUntilNavigationEnds = false;
         stopNextTurnPreview();
         stopEtaCycler();
+        stopNavDisplayWatchdog();
         mReroutingActive = false;
         mNextManeuver = Arrow.None;
         mNextManeuverV2 = ArrowV2.None;
@@ -2032,6 +2046,46 @@ public class NotificationMonitor extends NotificationListenerService {
             mShowingNextPreview = false;
             sendCurrentArrow();
         }
+    }
+
+    private static final long NAV_REASSERT_INTERVAL_MS = 10_000L;
+    private boolean mNavWatchdogRunning;
+
+    /**
+     * Re-sends the current navigation frame while a session is active.
+     * Navigation sends are otherwise purely event-driven: once the compass,
+     * the idle clock, or the HUD firmware's own timeout displaces the frame,
+     * nothing restores it until the next notification parse, which can be a
+     * long time coming on a quiet stretch. This bounds the switch-back.
+     * The explicit running flag exists for the same reason as the ETA
+     * cycler's: hasCallbacks() can briefly lie while run() executes.
+     */
+    private final Runnable mNavDisplayWatchdog = new Runnable() {
+        @Override
+        public void run() {
+            if (!mIsNavigating) {
+                mNavWatchdogRunning = false;
+                return;
+            }
+            if (!mReroutingActive && mDistanceNum != null) {
+                sHud = HudSessionManager.getInstance(NotificationMonitor.this).getHud();
+                updateHudInformation();
+            }
+            mMonitorHandler.postDelayed(this, NAV_REASSERT_INTERVAL_MS);
+        }
+    };
+
+    private void startNavDisplayWatchdog() {
+        if (mNavWatchdogRunning) {
+            return;
+        }
+        mNavWatchdogRunning = true;
+        mMonitorHandler.postDelayed(mNavDisplayWatchdog, NAV_REASSERT_INTERVAL_MS);
+    }
+
+    private void stopNavDisplayWatchdog() {
+        mNavWatchdogRunning = false;
+        mMonitorHandler.removeCallbacks(mNavDisplayWatchdog);
     }
 
     /**
