@@ -20,6 +20,15 @@ enum GmapsTheme {
 
 
 public class GmapsScreenDetector extends ScreenDetector {
+    // Debug frame dumps are off by default: writing 7 PNGs per detection
+    // cycle (~1.5 s) burns flash and persists full navigation screens.
+    private static final boolean STORE_DEBUG_IMAGES = false;
+
+    private static void storeDebugBitmap(android.graphics.Bitmap bitmap, String path) {
+        if (STORE_DEBUG_IMAGES) {
+            ImageUtils.storeBitmap(bitmap, path);
+        }
+    }
     private static final String TAG = GmapsScreenDetector.class.getSimpleName();
 
     public final static String GmapImage = "gmap.png";
@@ -97,7 +106,7 @@ public class GmapsScreenDetector extends ScreenDetector {
             // road
             //=====================================
             Bitmap half_screen_img = Bitmap.createBitmap(screen, 0, 0, screen.getWidth(), screen_height >> 1);
-            ImageUtils.storeBitmap(half_screen_img, MainActivity.SCREENCAP_STORE_DIRECTORY + "half_up.png");
+            storeDebugBitmap(half_screen_img, MainActivity.SCREENCAP_STORE_DIRECTORY + "half_up.png");
 
             Rect road_roi = getRoi(2, half_screen_img, RoadBgGreen_Day);
 
@@ -123,7 +132,7 @@ public class GmapsScreenDetector extends ScreenDetector {
             if (!road_roi.valid()) {
                 return;
             }
-            ImageUtils.storeBitmap(Bitmap.createBitmap(half_screen_img, road_roi.x, road_roi.y, road_roi.width, road_roi.height), MainActivity.SCREENCAP_STORE_DIRECTORY + "road.png");
+            storeDebugBitmap(Bitmap.createBitmap(half_screen_img, road_roi.x, road_roi.y, road_roi.width, road_roi.height), MainActivity.SCREENCAP_STORE_DIRECTORY + "road.png");
 
             final int gmapHeight = screen_height - road_roi.y;
             if (gmapHeight < 0) {
@@ -132,14 +141,14 @@ public class GmapsScreenDetector extends ScreenDetector {
             Bitmap gmapScreen = Bitmap.createBitmap(screen, road_roi.x, road_roi.y, road_roi.width, gmapHeight);
 
             // write bitmap to a file
-            ImageUtils.storeBitmap(gmapScreen, MainActivity.SCREENCAP_STORE_DIRECTORY + GmapImage);
+            storeDebugBitmap(gmapScreen, MainActivity.SCREENCAP_STORE_DIRECTORY + GmapImage);
 
             road_detect_result = true;
             //=====================================
             // arrow
             //=====================================
             Bitmap gmapScreenHalfDown = Bitmap.createBitmap(gmapScreen, 0, gmapScreen.getHeight() >> 1, gmapScreen.getWidth(), gmapScreen.getHeight() >> 1);
-            ImageUtils.storeBitmap(gmapScreenHalfDown, MainActivity.SCREENCAP_STORE_DIRECTORY + "gmap_half_dw.png");
+            storeDebugBitmap(gmapScreenHalfDown, MainActivity.SCREENCAP_STORE_DIRECTORY + "gmap_half_dw.png");
 
             final boolean approveArrowStatic = false;
             Rect arrow_roi = null;
@@ -172,7 +181,7 @@ public class GmapsScreenDetector extends ScreenDetector {
                 if (width > 0 && height > 0) {
                     map_roi_image = Bitmap.createBitmap(gmapScreen, x, y, width, height);
                     // write bitmap to a file
-                    ImageUtils.storeBitmap(map_roi_image, MainActivity.SCREENCAP_STORE_DIRECTORY + MapImage);
+                    storeDebugBitmap(map_roi_image, MainActivity.SCREENCAP_STORE_DIRECTORY + MapImage);
                 }
             }
             //=====================================
@@ -204,7 +213,7 @@ public class GmapsScreenDetector extends ScreenDetector {
             final boolean lane_roi_exist = lane_roi.valid() && Math.abs(lane_roi.width - road_roi.width) < LANE_ROI_WIDTH_TOL;
             if (lane_roi_exist) {
                 Bitmap lane_roi_image = Bitmap.createBitmap(map_roi_image, lane_roi.x, lane_roi.y, lane_roi.width, lane_roi.height);
-                ImageUtils.storeBitmap(lane_roi_image, MainActivity.SCREENCAP_STORE_DIRECTORY + LaneImage);
+                storeDebugBitmap(lane_roi_image, MainActivity.SCREENCAP_STORE_DIRECTORY + LaneImage);
 
                 final int lane_color = theme == GmapsTheme.DayV1 || theme == GmapsTheme.NightV1 ? LaneDivideWhiteV1 :
                         theme == GmapsTheme.V2 ? LaneDivideWhiteV2 : 0;
@@ -213,15 +222,15 @@ public class GmapsScreenDetector extends ScreenDetector {
                     if (landDetectToHUD(laneDetectResult)) {
 
                     } else {
-                        hud.setLanes((char) 0, (char) 0);
-                        ImageUtils.storeBitmap(lane_roi_image, MainActivity.SCREENCAP_STORE_DIRECTORY + "NG_lane.png");
+                        currentHud().setLanes((char) 0, (char) 0);
+                        storeDebugBitmap(lane_roi_image, MainActivity.SCREENCAP_STORE_DIRECTORY + "NG_lane.png");
                     }
                 } else {
-                    hud.setLanes((char) 0, (char) 0);
-                    ImageUtils.storeBitmap(lane_roi_image, MainActivity.SCREENCAP_STORE_DIRECTORY + "NG_lane.png");
+                    currentHud().setLanes((char) 0, (char) 0);
+                    storeDebugBitmap(lane_roi_image, MainActivity.SCREENCAP_STORE_DIRECTORY + "NG_lane.png");
                 }
             } else {
-                hud.setLanes((char) 0, (char) 0);
+                currentHud().setLanes((char) 0, (char) 0);
             }
             lane_detect_result = lane_roi_exist;
 
@@ -333,7 +342,7 @@ public class GmapsScreenDetector extends ScreenDetector {
                 hasDrivingLane = true;
             }
         }
-        hud.setLanes(nArrow, nOutline);
+        currentHud().setLanes(nArrow, nOutline);
 
         String msg = "";
         for (Boolean b : laneDetectResult) {
