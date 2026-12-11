@@ -4,6 +4,7 @@ package sky4s.garminhud.app.detect;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 
+import sky4s.garminhud.app.HudSessionManager;
 import sky4s.garminhud.app.MainActivity;
 import sky4s.garminhud.app.MainActivityPostman;
 import sky4s.garminhud.app.R;
@@ -43,6 +44,32 @@ public abstract class ScreenDetector {
         hud = activity.mHud;
         if (null == postman) {
             postman = MainActivityPostman.toMainActivityInstance(activity, activity.getString(R.string.broadcast_sender_image_detect));
+        }
+    }
+
+    /**
+     * The HUD object is replaceable at runtime (HudSessionManager.restart()
+     * after a permission grant, shutdown(), ...). Never send through the
+     * reference captured at construction; fetch the current HUD every time,
+     * like AutoMapaScreenDetector does.
+     */
+    protected HUDInterface currentHud() {
+        if (activity != null) {
+            HUDInterface current = HudSessionManager.getInstance(activity).getHud();
+            if (current != null) {
+                hud = current;
+                return current;
+            }
+        }
+        return hud;
+    }
+
+    /** Drops the static activity/postman references when the activity dies. */
+    public static void release(MainActivity owner) {
+        if (activity == owner) {
+            activity = null;
+            hud = null;
+            postman = null;
         }
     }
 
