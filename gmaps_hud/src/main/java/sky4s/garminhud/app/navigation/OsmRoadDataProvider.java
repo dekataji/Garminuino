@@ -41,15 +41,30 @@ public final class OsmRoadDataProvider {
         public final Integer speedLimitKmh;
         /** True when an OSM speed_camera node is within {@link #CAMERA_RADIUS_M}. */
         public final boolean speedCameraAhead;
+        /**
+         * When this data was actually fetched from Overpass (wall clock ms).
+         * Cached re-deliveries keep the original stamp, so consumers can age
+         * the data from the fetch, not from the last re-delivery.
+         */
+        public final long fetchedAtMs;
 
         RoadData(Integer speedLimitKmh, boolean speedCameraAhead) {
+            this(speedLimitKmh, speedCameraAhead, System.currentTimeMillis());
+        }
+
+        RoadData(Integer speedLimitKmh, boolean speedCameraAhead, long fetchedAtMs) {
             this.speedLimitKmh = speedLimitKmh;
             this.speedCameraAhead = speedCameraAhead;
+            this.fetchedAtMs = fetchedAtMs;
         }
     }
 
     public interface Callback {
-        /** Invoked on the provider's background thread. */
+        /**
+         * Invoked on the provider's background thread for fresh fetches, and
+         * synchronously on the caller's thread for throttled (cached) results.
+         * Implementations must be thread-safe and cheap.
+         */
         void onRoadData(RoadData data);
     }
 
@@ -75,6 +90,15 @@ public final class OsmRoadDataProvider {
      * result (possibly null) without a network request.
      */
     public void query(double lat, double lon, Callback callback) {
+        query(lat, lon, Double.NaN, callback);
+    }
+
+    /**
+     * Requests road data for the given position, with the device's bearing
+     * (degrees, NaN when unknown) so speed cameras behind the direction of
+     * travel are not reported as ahead.
+     */
+    public void query(double lat, double lon, double bearingDeg, Callback callback) {
         boolean shouldFetch;
         RoadData cached;
         synchronized (mLock) {
@@ -92,35 +116,37 @@ public final class OsmRoadDataProvider {
             }
         }
         if (shouldFetch) {
-            mExecutor.execute(() -> fetch(lat, lon, callback));
+            mExecutor.execute(() -> fetch(lat, lon, bearingDeg, callback));
         } else if (callback != null) {
             callback.onRoadData(cached);
         }
     }
 
-    private void fetch(double lat, double lon, Callback callback) {
+    private void fetch(double lat, double lon, double bearingDeg, Callback callback) {
         RoadData result = null;
         HttpURLConnection connection = null;
         try {
             String query = "[out:json];"
                     + "(way(around:60," + lat + "," + lon + ")[maxspeed];"
                     + "node(around:600," + lat + "," + lon + ")[highway=speed_camera];);"
-                    + "out tags;";
+                    + "out geom;";
             URL url = new URL(OVERPASS_URL + "?data=" + URLEncoder.encode(query, "UTF-8"));
             connection = (HttpURLConnection) url.openConnection();
             connection.setConnectTimeout(10_000);
             connection.setReadTimeout(15_000);
             connection.setRequestProperty("User-Agent", "Garminuino/1.0 (OSM speed limit lookup)");
             if (connection.getResponseCode() == HttpURLConnection.HTTP_OK) {
-                BufferedReader reader = new BufferedReader(
-                        new InputStreamReader(connection.getInputStream(), "UTF-8"));
                 StringBuilder body = new StringBuilder();
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    body.append(line);
+                try (BufferedReader reader = new BufferedReader(
+                        new InputStreamReader(connection.getInputStream(), "UTF-8"))) {
+                    String line;
+                    // Cap the body: a hostile or broken endpoint must not be
+                    // able to grow memory without bound.
+                    while (body.length() < 512_000 && (line = reader.readLine()) != null) {
+                        body.append(line);
+                    }
                 }
-                reader.close();
-                result = parse(new JSONObject(body.toString()), lat, lon);
+                result = parse(new JSONObject(body.toString()), lat, lon, bearingDeg);
             } else {
                 Log.w(TAG, "Overpass HTTP " + connection.getResponseCode());
             }
@@ -144,8 +170,9 @@ public final class OsmRoadDataProvider {
         }
     }
 
-    private RoadData parse(JSONObject root, double lat, double lon) {
+    private RoadData parse(JSONObject root, double lat, double lon, double bearingDeg) {
         Integer limit = null;
+        double bestWayDistanceM = Double.MAX_VALUE;
         boolean camera = false;
         JSONArray elements = root.optJSONArray("elements");
         if (elements == null) {
@@ -164,17 +191,96 @@ public final class OsmRoadDataProvider {
                 double elLat = element.optDouble("lat", Double.NaN);
                 double elLon = element.optDouble("lon", Double.NaN);
                 if (!Double.isNaN(elLat) && !Double.isNaN(elLon)
-                        && haversineM(lat, lon, elLat, elLon) <= CAMERA_RADIUS_M) {
+                        && haversineM(lat, lon, elLat, elLon) <= CAMERA_RADIUS_M
+                        && isAhead(lat, lon, elLat, elLon, bearingDeg)) {
                     camera = true;
                 }
                 continue;
             }
             Integer parsed = parseMaxspeed(tags.optString("maxspeed", null));
-            if (parsed != null && (limit == null || parsed < limit)) {
+            if (parsed == null) {
+                continue;
+            }
+            // The limit of the NEAREST way wins. Taking the minimum of every
+            // way in the radius systematically under-reports the limit (a
+            // 30 km/h service road next to an 80 km/h main road), which fed
+            // false overspeed warnings.
+            double distance = wayDistanceM(element, lat, lon);
+            if (limit == null || distance < bestWayDistanceM
+                    || (distance == bestWayDistanceM && parsed < limit)) {
                 limit = parsed;
+                bestWayDistanceM = distance;
             }
         }
         return new RoadData(limit, camera);
+    }
+
+    /** Minimum distance from the query point to a way's geometry, in metres. */
+    private static double wayDistanceM(JSONObject way, double lat, double lon) {
+        JSONArray geometry = way.optJSONArray("geometry");
+        if (geometry == null || geometry.length() == 0) {
+            // No geometry returned: treat as far away so a way with geometry
+            // always beats it, but it can still win when it is the only way.
+            return Double.MAX_VALUE;
+        }
+        double best = Double.MAX_VALUE;
+        double prevLat = Double.NaN, prevLon = Double.NaN;
+        for (int i = 0; i < geometry.length(); i++) {
+            JSONObject point = geometry.optJSONObject(i);
+            if (point == null) {
+                continue;
+            }
+            double pLat = point.optDouble("lat", Double.NaN);
+            double pLon = point.optDouble("lon", Double.NaN);
+            if (Double.isNaN(pLat) || Double.isNaN(pLon)) {
+                continue;
+            }
+            best = Math.min(best, haversineM(lat, lon, pLat, pLon));
+            if (!Double.isNaN(prevLat)) {
+                best = Math.min(best, distanceToSegmentM(lat, lon, prevLat, prevLon, pLat, pLon));
+            }
+            prevLat = pLat;
+            prevLon = pLon;
+        }
+        return best;
+    }
+
+    /** Distance from a point to a segment, equirectangular approximation. */
+    static double distanceToSegmentM(double lat, double lon,
+                                     double lat1, double lon1, double lat2, double lon2) {
+        double kx = 111_320.0 * Math.cos(Math.toRadians(lat));
+        double ky = 110_540.0;
+        double px = lon * kx, py = lat * ky;
+        double ax = lon1 * kx, ay = lat1 * ky;
+        double bx = lon2 * kx, by = lat2 * ky;
+        double dx = bx - ax, dy = by - ay;
+        double lengthSq = dx * dx + dy * dy;
+        double t = lengthSq == 0 ? 0 : ((px - ax) * dx + (py - ay) * dy) / lengthSq;
+        t = Math.max(0, Math.min(1, t));
+        double cx = ax + t * dx, cy = ay + t * dy;
+        return Math.hypot(px - cx, py - cy);
+    }
+
+    /** Initial bearing from point 1 to point 2, degrees in [0, 360). */
+    static double bearingDeg(double lat1, double lon1, double lat2, double lon2) {
+        double dLon = Math.toRadians(lon2 - lon1);
+        double y = Math.sin(dLon) * Math.cos(Math.toRadians(lat2));
+        double x = Math.cos(Math.toRadians(lat1)) * Math.sin(Math.toRadians(lat2))
+                - Math.sin(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2)) * Math.cos(dLon);
+        return (Math.toDegrees(Math.atan2(y, x)) + 360.0) % 360.0;
+    }
+
+    /** True when the target lies within a +/-60 degree cone of the bearing. */
+    static boolean isAhead(double lat, double lon, double targetLat, double targetLon,
+                           double bearingDeg) {
+        if (Double.isNaN(bearingDeg)) {
+            return true;
+        }
+        double diff = Math.abs(bearingDeg(lat, lon, targetLat, targetLon) - bearingDeg) % 360.0;
+        if (diff > 180.0) {
+            diff = 360.0 - diff;
+        }
+        return diff <= 60.0;
     }
 
     /**
