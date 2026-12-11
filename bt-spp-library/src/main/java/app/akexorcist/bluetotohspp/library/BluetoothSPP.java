@@ -91,7 +91,9 @@ public class BluetoothSPP {
         try {
             if (mBluetoothAdapter == null || mBluetoothAdapter.getAddress().equals(null))
                 return false;
-        } catch (NullPointerException e) {
+        } catch (RuntimeException e) {
+             // NullPointerException, or SecurityException on Android 12+ when
+             // BLUETOOTH_CONNECT is not granted (getAddress is permission-gated).
              return false;
         }
         return true;
@@ -276,27 +278,31 @@ public class BluetoothSPP {
         mBluetoothAdapter.enable();
     }
     
-    public void send(byte[] data, boolean CRLF) {
-        if(mChatService.getState() == BluetoothState.STATE_CONNECTED) {
-            if(CRLF) {
-                byte[] data2 = new byte[data.length + 2];
-                for(int i = 0 ; i < data.length ; i++) 
-                    data2[i] = data[i];
-                data2[data2.length - 2] = 0x0A;
-                data2[data2.length - 1] = 0x0D;
-                mChatService.write(data2);
-            } else {
-                mChatService.write(data);
-            }
+    // Returns true only when the bytes were handed to a connected socket;
+    // false when there is no service or the link is not STATE_CONNECTED.
+    public boolean send(byte[] data, boolean CRLF) {
+        if(mChatService == null || mChatService.getState() != BluetoothState.STATE_CONNECTED) {
+            return false;
+        }
+        if(CRLF) {
+            byte[] data2 = new byte[data.length + 2];
+            for(int i = 0 ; i < data.length ; i++)
+                data2[i] = data[i];
+            data2[data2.length - 2] = 0x0A;
+            data2[data2.length - 1] = 0x0D;
+            return mChatService.write(data2);
+        } else {
+            return mChatService.write(data);
         }
     }
     
-    public void send(String data, boolean CRLF) {
-        if(mChatService.getState() == BluetoothState.STATE_CONNECTED) {
-            if(CRLF) 
-                data += "\r\n"; 
-            mChatService.write(data.getBytes());
+    public boolean send(String data, boolean CRLF) {
+        if(mChatService == null || mChatService.getState() != BluetoothState.STATE_CONNECTED) {
+            return false;
         }
+        if(CRLF)
+            data += "\r\n";
+        return mChatService.write(data.getBytes());
     }
     
     public String getConnectedDeviceName() {
