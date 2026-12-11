@@ -1,0 +1,9 @@
+# Build outputs — never commit these (see AGENTS.md conventions)
+.gradle/
+build/
+*/build/
+local.properties
+*.apk
+*.aab
+keystore.properties
+*.bak-local
