@@ -34,6 +34,7 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.provider.Settings;
+import android.service.notification.NotificationListenerService;
 import android.text.TextUtils;
 import android.util.DisplayMetrics;
 import android.util.Log;
@@ -50,6 +51,11 @@ import android.widget.TextView;
 import android.widget.Toast;
 import android.graphics.Typeface;
 import android.content.res.ColorStateList;
+
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
 
 import com.google.android.material.navigation.NavigationView;
 
@@ -786,7 +792,19 @@ public class MainActivity extends AppCompatActivity {
         AppCompatDelegate.setDefaultNightMode(stateDarkMode);
 
         super.onCreate(savedInstanceState);
+        // Edge-to-edge: targetSdk 36 draws behind the system bars on
+        // Android 15+, so pad the settings scroll view with the system-bar
+        // insets to keep the bottom cards clear of the navigation bar.
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
         setContentView(R.layout.activity_main);
+        View scrollSettings = findViewById(R.id.scrollSettings);
+        final int basePaddingBottom = scrollSettings.getPaddingBottom();
+        ViewCompat.setOnApplyWindowInsetsListener(scrollSettings, (v, windowInsets) -> {
+            Insets systemBars = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars());
+            v.setPadding(v.getPaddingLeft(), v.getPaddingTop(), v.getPaddingRight(),
+                    basePaddingBottom + systemBars.bottom);
+            return windowInsets;
+        });
 
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
@@ -1038,6 +1056,7 @@ public class MainActivity extends AppCompatActivity {
         if (mImageDetectListener != null) {
             mImageDetectListener.close();
         }
+        sky4s.garminhud.app.detect.ScreenDetector.release(this);
         if (mProjectionThread != null) {
             mProjectionThread.quitSafely();
         }
@@ -1076,6 +1095,12 @@ public class MainActivity extends AppCompatActivity {
         log("isEnabledNLS = " + mIsNLSEnabled);
         if (!mIsNLSEnabled) {
             showConfirmDialog();
+        } else if (!NotificationMonitor.isListenerConnected()) {
+            // Grant is ON but the listener is not bound (killed app, stale
+            // binding): force a fresh bind. This is the same thing the
+            // manual off/on toggle does, done automatically on every launch.
+            NotificationListenerService.requestRebind(
+                    new ComponentName(this, NotificationMonitor.class));
         }
         // Usage access may have been granted in system settings; refresh the button.
         if (mGrantUsageAccessButton != null && mAutoStartMapsOpenSwitch != null) {
@@ -1134,16 +1159,16 @@ public class MainActivity extends AppCompatActivity {
     private CompoundButton.OnCheckedChangeListener mOnCheckedChangedListener = new CompoundButton.OnCheckedChangeListener() {
         @Override
         public void onCheckedChanged(CompoundButton view, boolean b) {
-            switch (view.getId()) {
-                case R.id.switchArrowType:
+            // if-else instead of switch: AGP 9 compiles app code against a
+            // non-final R class, so R.id values are no longer case constants.
+            final int viewId = view.getId();
+            if (viewId == R.id.switchArrowType) {
                     final boolean arrowType2 = view.isChecked();
                     sendBooleanExtraByBroadcast(getString(R.string.broadcast_receiver_notification_monitor),
                             getString(R.string.option_arrow_type), arrowType2);
                     storeOptions(R.string.option_arrow_type, arrowType2);
                     view.setText(arrowType2 ? R.string.layout_element_arrow_type_v2 : R.string.layout_element_arrow_type_v1);
-                    break;
-
-                case R.id.switchShowSpeed:
+            } else if (viewId == R.id.switchShowSpeed) {
                     final boolean canShowSpeed = showSpeed(view.isChecked());
                     if (!canShowSpeed) {
                         view.setChecked(false);
@@ -1152,9 +1177,7 @@ public class MainActivity extends AppCompatActivity {
                     if (view.isChecked() && mAutoStartNavigationSwitch.isChecked()) {
                         requestBackgroundLocationForAutoStart();
                     }
-                    break;
-
-                case R.id.switchTrafficAndLane:
+            } else if (viewId == R.id.switchTrafficAndLane) {
                     if (view.isChecked()) {
                         // AutoMapa speed-limit comparison must use GPS speed, never OCR of the
                         // green current-speed value shown by AutoMapa.
@@ -1163,68 +1186,47 @@ public class MainActivity extends AppCompatActivity {
                         }
                         if (!mShowSpeedSwitch.isChecked()) {
                             view.setChecked(false);
-                            break;
+                            // Was a switch break: skips the storeOptions below.
+                            return;
                         }
                         startProjection();
                     } else {
                         stopProjection();
                     }
                     storeOptions(R.string.option_traffic_and_lane_detect, view.isChecked());
-                    break;
-
-                case R.id.switchLaneGuidance:
+            } else if (viewId == R.id.switchLaneGuidance) {
                     storeOptions(R.string.option_text_lane_guidance, view.isChecked());
                     sendBooleanExtraByBroadcast(getString(R.string.broadcast_receiver_notification_monitor),
                             getString(R.string.option_text_lane_guidance), view.isChecked());
-                    break;
-
-                case R.id.switchRoundaboutExitNumbers:
+            } else if (viewId == R.id.switchRoundaboutExitNumbers) {
                     storeOptions(R.string.roundabout_exit_numbers, view.isChecked());
                     sendBooleanExtraByBroadcast(getString(R.string.broadcast_receiver_notification_monitor),
                             getString(R.string.roundabout_exit_numbers), view.isChecked());
-                    break;
-
-                case R.id.switchRerouteIndicator:
+            } else if (viewId == R.id.switchRerouteIndicator) {
                     storeOptions(R.string.reroute_indicator, view.isChecked());
                     sendBooleanExtraByBroadcast(getString(R.string.broadcast_receiver_notification_monitor),
                             getString(R.string.reroute_indicator), view.isChecked());
-                    break;
-
-                case R.id.switchOverspeedAlert:
+            } else if (viewId == R.id.switchOverspeedAlert) {
                     storeOptions(R.string.overspeed_alert, view.isChecked());
                     notifySafetyPrefsChanged();
-                    break;
-
-                case R.id.switchSpeedCameraAlerts:
+            } else if (viewId == R.id.switchSpeedCameraAlerts) {
                     storeOptions(R.string.speed_camera_alerts, view.isChecked());
                     notifySafetyPrefsChanged();
-                    break;
-
-                case R.id.switchIdleClock:
+            } else if (viewId == R.id.switchIdleClock) {
                     storeOptions(R.string.option_idle_clock, view.isChecked());
-                    break;
-
-                case R.id.switchCompass:
+            } else if (viewId == R.id.switchCompass) {
                     storeOptions(R.string.option_compass_mode, view.isChecked());
-                    break;
-
-                case R.id.switchCompassStreet:
+            } else if (viewId == R.id.switchCompassStreet) {
                     storeOptions(R.string.option_compass_street, view.isChecked());
-                    break;
-
-                case R.id.switchAutoStartNavigation:
+            } else if (viewId == R.id.switchAutoStartNavigation) {
                     storeOptions(R.string.option_auto_start_navigation, view.isChecked());
                     if (view.isChecked() && mShowSpeedSwitch.isChecked()) {
                         requestBackgroundLocationForAutoStart();
                     }
-                    break;
-
-                case R.id.switchAutoStartMapsOpen:
+            } else if (viewId == R.id.switchAutoStartMapsOpen) {
                     storeOptions(R.string.option_auto_start_maps_open, view.isChecked());
                     updateUsageAccessButton();
-                    break;
-
-                case R.id.switchDarkModeAuto:
+            } else if (viewId == R.id.switchDarkModeAuto) {
                     final boolean isDarkModeAuto = view.isChecked();
                     mDarkModeManualSwitch.setEnabled(!isDarkModeAuto);
                     storeOptions(R.string.option_dark_mode_auto, isDarkModeAuto);
@@ -1238,18 +1240,14 @@ public class MainActivity extends AppCompatActivity {
                                 AppCompatDelegate.MODE_NIGHT_NO);
                         recreate();
                     }
-                    break;
-
-                case R.id.switchDarkModeMan:
+            } else if (viewId == R.id.switchDarkModeMan) {
                     final boolean isDarkModeManualEnabled = view.isChecked();
                     storeOptions(R.string.option_dark_mode_man, isDarkModeManualEnabled);
                     storeIntOptions(R.string.state_dark_mode, isDarkModeManualEnabled ?
                             AppCompatDelegate.MODE_NIGHT_YES :
                             AppCompatDelegate.MODE_NIGHT_NO);
                     recreate();
-                    break;
-
-                case R.id.switchAutoBrightness:
+            } else if (viewId == R.id.switchAutoBrightness) {
                     SwitchCompat theAutoBrightness = (SwitchCompat) view;
                     final boolean autoBrightness = theAutoBrightness.isChecked();
                     storeOptions(R.string.option_auto_brightness, autoBrightness);
@@ -1269,33 +1267,24 @@ public class MainActivity extends AppCompatActivity {
                             mHud.setBrightness(brightness);
                         }
                     }
-                    break;
-
-                default:
-                    break;
             }
         }
     };
 
     public void buttonOnClicked(View view) {
-        switch (view.getId()) {
-            case R.id.btnScanHUD:
+        // if-else instead of switch, for the same non-final R reason as above.
+        final int viewId = view.getId();
+        if (viewId == R.id.btnScanHUD) {
                 log("Scan for HUD...");
                 if (!IGNORE_BT_DEVICE) {
                     initializeHUD();
                     HudSessionManager.getInstance(this).openConnectionPicker(this);
                 }
-                break;
-
-            case R.id.btnDisconnectHUD:
+        } else if (viewId == R.id.btnDisconnectHUD) {
                 log("Disconnect HUD...");
                 if (null != mHud) {
                     mHud.disconnect();
                 }
-                break;
-
-            default:
-                break;
         }
     }
 
