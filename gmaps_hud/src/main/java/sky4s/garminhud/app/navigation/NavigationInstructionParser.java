@@ -17,7 +17,8 @@ public final class NavigationInstructionParser {
             "(?iu)(?:^|\\bza\\s+)(\\d+(?:[\\.,]\\d+)?)\\s*(km|m|mi|ft|metr(?:y|ow|ów|a)?)\\b");
     private static final Pattern LEADING_DISTANCE = Pattern.compile(
             "(?iu)^\\s*(\\d+(?:[\\.,]\\d+)?)\\s*(km|m|mi|ft|metr(?:y|ow|ów|a)?)\\s*(?:[·•\\-–—]|$)");
-    private static final Pattern CLOCK = Pattern.compile("(?<!\\d)([01]?\\d|2[0-3]):([0-5]\\d)(?!\\d)");
+    private static final Pattern CLOCK = Pattern.compile(
+            "(?<!\\d)([01]?\\d|2[0-3]):([0-5]\\d)(?!\\d)(?:\\s*([aA]|[pP])\\.?[mM]\\.?)?");
     // Google Maps merges two close maneuvers into one notification, e.g.
     // "Turn left onto Main St, then turn right onto Oak Ave".
     private static final Pattern THEN_CLAUSE = Pattern.compile("(?iu)(?:,|;)?\\s+then\\s+(.+?)\\s*$");
@@ -212,8 +213,12 @@ public final class NavigationInstructionParser {
         if (value.isEmpty()) {
             return Arrow.None;
         }
+        // The maneuver verb phrase leads the instruction; the street name after
+        // "onto"/"on" is not an instruction. Without this cut, names steer the
+        // arrow: "Turn right onto Leftover Road" contains "left".
+        value = stripStreetNameTail(value);
 
-        if (containsAny(value, "do celu", "dotar", "docelow", "destination", "arrive", "arrival")) {
+        if (containsAny(value, "do celu", "dotar", "docelow", "destination", "arrive", "arriving", "arrival")) {
             if (containsAny(value, "po lewej", "z lewej", "destination left")) {
                 return Arrow.ArrivalsLeft;
             }
@@ -227,7 +232,7 @@ public final class NavigationInstructionParser {
             return Arrow.LeftDown;
         }
 
-        boolean roundabout = containsAny(value, "rond", "roundabout");
+        boolean roundabout = value.contains("rond") || containsAny(value, "roundabout");
         boolean left = containsAny(value, "w lewo", "lewej", "left");
         boolean right = containsAny(value, "w prawo", "prawej", "right");
         boolean slight = containsAny(value, "lekko", "lagod", "slight", "easy");
@@ -312,14 +317,32 @@ public final class NavigationInstructionParser {
     private static Clock parseClock(String text) {
         Matcher matcher = CLOCK.matcher(clean(text));
         if (!matcher.find()) return null;
-        return new Clock(Integer.parseInt(matcher.group(1)), Integer.parseInt(matcher.group(2)));
+        int hour = Integer.parseInt(matcher.group(1));
+        int minute = Integer.parseInt(matcher.group(2));
+        String meridiem = matcher.group(3);
+        if (meridiem != null) {
+            // 12-hour input ("ETA 2:44 PM"): convert to 24-hour so the HUD
+            // arrival clock and the remaining-minutes math are right.
+            boolean pm = meridiem.equalsIgnoreCase("p");
+            if (pm && hour < 12) hour += 12;
+            if (!pm && hour == 12) hour = 0;
+        }
+        return new Clock(hour, minute);
     }
 
     private static int minutesUntil(int nowHour, int nowMinute, int arrivalHour, int arrivalMinute) {
         int now = nowHour * 60 + nowMinute;
         int arrival = arrivalHour * 60 + arrivalMinute;
         int delta = arrival - now;
-        return delta < 0 ? delta + 24 * 60 : delta;
+        if (delta < -30) {
+            // Arrival is genuinely tomorrow (e.g. a late-night ETA past midnight).
+            delta += 24 * 60;
+        } else if (delta < 0) {
+            // Slightly stale ETA (traffic re-route, clock skew): we are
+            // effectively there, not 23+ hours away.
+            delta = 0;
+        }
+        return delta;
     }
 
     private static String normalizeUnit(String unit) {
@@ -341,9 +364,44 @@ public final class NavigationInstructionParser {
 
     private static boolean containsAny(String value, String... needles) {
         for (String needle : needles) {
-            if (value.contains(needle)) return true;
+            if (containsNeedle(value, needle)) return true;
         }
         return false;
+    }
+
+    // English direction words that also occur inside street names
+    // ("Leftover", "Wright", "Easy Street") and therefore need word
+    // boundaries. Polish needles are stems of inflected forms ("docelow"
+    // for docelowe/docelowego, "zawroc", "dotar") and must stay substring.
+    private static final String[] WORD_BOUNDARY_NEEDLES = {
+            "left", "right", "easy", "exit", "ramp", "sharp", "slight",
+            "straight", "continue", "destination", "arrive", "arriving",
+            "arrival", "roundabout"};
+
+    private static boolean containsNeedle(String value, String needle) {
+        for (String word : WORD_BOUNDARY_NEEDLES) {
+            if (word.equals(needle)) {
+                return Pattern.compile("\\b" + Pattern.quote(needle) + "\\b")
+                        .matcher(value).find();
+            }
+        }
+        return value.contains(needle);
+    }
+
+    private static String stripStreetNameTail(String value) {
+        int onto = value.indexOf(" onto ");
+        if (onto > 0) {
+            return value.substring(0, onto);
+        }
+        int on = value.indexOf(" on ");
+        if (on > 0) {
+            String head = value.substring(0, on);
+            if (head.contains("turn") || head.contains("keep") || head.contains("head")
+                    || head.contains("skrec") || head.contains("w lewo") || head.contains("w prawo")) {
+                return head;
+            }
+        }
+        return value;
     }
 
     public static final class Result {
