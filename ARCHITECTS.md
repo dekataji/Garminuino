@@ -34,6 +34,9 @@ from Google Maps / AutoMapa, parses the instruction text and distance, and drive
 Owns the rerouting state: while the nav app recalculates it sends a neutral
 `setDirection(AsDirection, ArrowOnly, AsDirection)` frame (blank arrow) instead of leaving
 a stale manoeuvre on screen, and keeps the last known distance.
+Owns the near-turn blink (`app/TurnBlink.java`): at 100 m or less it alternates the
+manoeuvre frame with the blank frame, 700 ms on and 300 ms off. Next-turn preview
+pauses during the blink. The blink stops on rerouting, session end, and listener loss.
 
 ### NavigationInstructionParser (`app/navigation/NavigationInstructionParser.java`)
 Turns free-text instructions into structured manoeuvres:
