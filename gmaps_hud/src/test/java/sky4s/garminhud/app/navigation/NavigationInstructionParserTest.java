@@ -159,6 +159,61 @@ public class NavigationInstructionParserTest {
     }
 
     @Test
+    public void streetNameContainingLeftDoesNotSteerArrow() {
+        // "Leftover" contains the substring "left"; the maneuver is RIGHT.
+        NavigationInstructionParser.Result result = NavigationInstructionParser.parseGoogle(
+                "Turn right onto Leftover Road",
+                "200 m", "", 0, 0, 12, 0);
+        assertEquals(Arrow.Right, result.maneuver);
+    }
+
+    @Test
+    public void streetNameContainingRightDoesNotSteerArrow() {
+        NavigationInstructionParser.Result result = NavigationInstructionParser.parseGoogle(
+                "Turn left onto Wright Street",
+                "200 m", "", 0, 0, 12, 0);
+        assertEquals(Arrow.Left, result.maneuver);
+    }
+
+    @Test
+    public void easyStreetDoesNotMakeTurnSlight() {
+        NavigationInstructionParser.Result result = NavigationInstructionParser.parseGoogle(
+                "Turn right on Easy Street",
+                "200 m", "", 0, 0, 12, 0);
+        assertEquals(Arrow.Right, result.maneuver);
+    }
+
+    @Test
+    public void continueOnStreetWithDirectionSubstringStaysStraight() {
+        NavigationInstructionParser.Result result = NavigationInstructionParser.parseGoogle(
+                "Continue on Leftover Road",
+                "1 km", "", 0, 0, 12, 0);
+        assertEquals(Arrow.Straight, result.maneuver);
+    }
+
+    @Test
+    public void twelveHourEtaIsConvertedTo24Hour() {
+        NavigationInstructionParser.Result result = NavigationInstructionParser.parseGoogle(
+                "Turn left onto Main St",
+                "500 m",
+                "ETA 2:44 PM",
+                0, 0, 12, 0);
+        assertNotNull(result.arrival);
+        assertEquals(14, result.arrival.hour);
+        assertEquals(164, result.remainingMinutes.intValue());
+    }
+
+    @Test
+    public void slightlyStaleEtaClampsToZeroNotNextDay() {
+        NavigationInstructionParser.Result result = NavigationInstructionParser.parseGoogle(
+                "Turn left onto Main St",
+                "500 m",
+                "Dotrzesz o 12:44",
+                0, 0, 12, 50);
+        assertEquals(0, result.remainingMinutes.intValue());
+    }
+
+    @Test
     public void roundaboutExitPopulatesResult() {
         NavigationInstructionParser.Result result = NavigationInstructionParser.parseGoogle(
                 "At the roundabout, take the 2nd exit onto Main St",
