@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Navigation diagnostics contain raw route/street/destination text and are
+     local-only by design: keep them out of cloud backup and device transfer. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="navigation-diagnostics/" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="navigation-diagnostics/" />
+    </device-transfer>
+</data-extraction-rules>
