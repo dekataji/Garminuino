@@ -26,7 +26,9 @@ public class MainActivityPostman {
 
     private void checkIntentForExtra() {
         if (null == intent2Main) {
-            intent2Main = new Intent(toWho);
+            // Pin the broadcast to this app: the action string alone would let
+            // any app on the device receive these messages.
+            intent2Main = new Intent(toWho).setPackage(context.getPackageName());
         }
     }
 
