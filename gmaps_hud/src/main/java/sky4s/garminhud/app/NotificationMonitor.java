@@ -57,7 +57,7 @@ import sky4s.garminhud.hud.HUDInterface;
 import chutka.bitman.com.speedometersimplified.LocationService;
 
 public class NotificationMonitor extends NotificationListenerService {
-    private static final boolean STORE_IMG = true;
+    private static final boolean STORE_IMG = false;
 
     private String mImageDir;
 
@@ -118,19 +118,21 @@ public class NotificationMonitor extends NotificationListenerService {
 
     // Lane guidance parsed from notification text ("Use the left 2 lanes ...").
     // -1 means no text lane state was ever sent (screen detector owns the lanes then).
-    private int mLastTextLaneOutline = -1;
-    private int mLastTextLaneArrow = -1;
+    private volatile int mLastTextLaneOutline = -1;
+    private volatile int mLastTextLaneArrow = -1;
 
     private volatile String mDistanceNum = null;
     private static volatile String mDistanceUnit = null;
-    private String mRemainingHours = null;
-    private String mRemainingMinutes = null;
-    private String mRemainingDistance = null;
-    private String mRemainingDistanceUnits = null;
-    private int mArrivalHours = -1;
-    private int mArrivalMinutes = -1;
-    private int mLastArrivalHours = -1;
-    private int mLastArrivalMinutes = -1;
+    // Written on the parse executor thread, read on the monitor handler
+    // thread (ETA cycler, retries, watchdog): volatile for visibility.
+    private volatile String mRemainingHours = null;
+    private volatile String mRemainingMinutes = null;
+    private volatile String mRemainingDistance = null;
+    private volatile String mRemainingDistanceUnits = null;
+    private volatile int mArrivalHours = -1;
+    private volatile int mArrivalMinutes = -1;
+    private volatile int mLastArrivalHours = -1;
+    private volatile int mLastArrivalMinutes = -1;
 
     private ExecutorService mExecutor;
     private RejectedExecutionHandler mRejectHandler = new ThreadPoolExecutor.DiscardOldestPolicy();
@@ -188,7 +190,7 @@ public class NotificationMonitor extends NotificationListenerService {
     private boolean mRoundaboutExitNumbersEnabled = true;
     private boolean mRerouteIndicatorEnabled = true;
     private boolean mReroutingActive = false;
-    private Integer mRoundaboutExit = null;
+    private volatile Integer mRoundaboutExit = null;
 
     /**
      * Reads the ETA display mode, migrating the legacy boolean option_show_eta
@@ -240,8 +242,11 @@ public class NotificationMonitor extends NotificationListenerService {
                 ? getCacheDir().getAbsolutePath()
                 : getExternalCacheDir().getAbsolutePath() + "/screenshots/";
         new File(mImageDir).mkdirs();
-        // Ensure queue notifications are around 1 second old
-        final int maxQueueSize = sHud.getMaxUpdatesPerSecond();
+        // Ensure queue notifications are around 1 second old.
+        // Floor the size: before Bluetooth init sHud is a DummyHUD reporting
+        // 1 update/sec, which would make this queue 1-deep and let any burst
+        // silently evict a pending navigation parse.
+        final int maxQueueSize = Math.max(6, sHud != null ? sHud.getMaxUpdatesPerSecond() : 6);
         mExecutor = new ThreadPoolExecutor(1, 1,
                 0L, TimeUnit.MILLISECONDS,
                 new LinkedBlockingQueue<>(maxQueueSize),
@@ -301,6 +306,8 @@ public class NotificationMonitor extends NotificationListenerService {
         mMonitorHandler.removeCallbacks(mRetryArrowUpdate);
         mMonitorHandler.removeCallbacks(mRetryDistanceUpdate);
         mMonitorHandler.removeCallbacks(mNextPreviewAlternator);
+        mMonitorHandler.removeCallbacks(mTurnBlinkTimer);
+        mTurnBlinkActive = false;
         stopEtaCycler();
         stopNavDisplayWatchdog();
         if (mMapsForegroundWatcher != null) {
@@ -322,6 +329,7 @@ public class NotificationMonitor extends NotificationListenerService {
     public void onListenerConnected() {
         super.onListenerConnected();
         sListenerConnected = true;
+        HudConnectionService.clearNotificationAccessAlert(this);
         NavigationDiagnostics.recordLifecycle(this, "notification_listener_connected");
         sHud = HudSessionManager.getInstance(this).getHud();
         mMonitorHandler.post(() -> {
@@ -361,8 +369,13 @@ public class NotificationMonitor extends NotificationListenerService {
     public void onListenerDisconnected() {
         super.onListenerDisconnected();
         sListenerConnected = false;
+        stopTurnBlink(false, false);
         NavigationDiagnostics.recordLifecycle(this, "notification_listener_disconnected");
         requestRebind(new android.content.ComponentName(this, NotificationMonitor.class));
+        // A revoke unbinds the listener: surface it now instead of failing
+        // silently until the user opens the app. A plain service kill keeps
+        // the grant, so this only fires when access is actually gone.
+        HudConnectionService.maybeAlertNotificationAccessLost(this);
     }
 
     @Override
@@ -1043,6 +1056,7 @@ public class NotificationMonitor extends NotificationListenerService {
         sActiveNavigationPackage = null;
         HudNavigationState.clearAutoMapaSpeedLimit();
         mSuppressAutoStartUntilNavigationEnds = false;
+        stopTurnBlink(false, false);
         stopNextTurnPreview();
         stopEtaCycler();
         stopNavDisplayWatchdog();
@@ -1330,7 +1344,12 @@ public class NotificationMonitor extends NotificationListenerService {
      * roundabout/flag overlays.</p>
      */
     private void handleRerouting() {
+        boolean wasBlinking = mTurnBlinkActive;
+        stopTurnBlink(false, false);
         if (!mRerouteIndicatorEnabled) {
+            if (wasBlinking) {
+                sendCurrentArrow();
+            }
             return;
         }
         if (mReroutingActive) {
@@ -1992,7 +2011,7 @@ public class NotificationMonitor extends NotificationListenerService {
     private final Runnable mRetryArrowUpdate = () -> {
         mArrowRetryScheduled = false;
         sHud = HudSessionManager.getInstance(this).getHud();
-        sendCurrentArrow();
+        sendArrowFrame();
         boolean sent = sHud != null && sHud.getSendResult();
         logi("Arrow retry " + currentArrowName() + " sent: " + (sent ? '1' : '0'));
         if (!sent) scheduleArrowRetry();
@@ -2006,6 +2025,10 @@ public class NotificationMonitor extends NotificationListenerService {
     private final Runnable mNextPreviewAlternator = new Runnable() {
         @Override
         public void run() {
+            if (mTurnBlinkActive) {
+                mShowingNextPreview = false;
+                return;
+            }
             if (!mNextTurnPreviewEnabled || sHud == null) {
                 return;
             }
@@ -2033,6 +2056,9 @@ public class NotificationMonitor extends NotificationListenerService {
     };
 
     private void startNextTurnPreview() {
+        if (mTurnBlinkActive) {
+            return;
+        }
         stopNextTurnPreview();
         if (!mNextTurnPreviewEnabled) {
             return;
@@ -2040,11 +2066,90 @@ public class NotificationMonitor extends NotificationListenerService {
         mMonitorHandler.postDelayed(mNextPreviewAlternator, NEXT_PREVIEW_INTERVAL_MS);
     }
 
+    private void suspendNextTurnPreview() {
+        mMonitorHandler.removeCallbacks(mNextPreviewAlternator);
+        mShowingNextPreview = false;
+    }
+
+    private void resumeNextTurnPreview() {
+        boolean hasPreview = mArrowTypeV2
+                ? mNextManeuverV2 != null && mNextManeuverV2 != ArrowV2.None
+                : mNextManeuver != null && mNextManeuver != Arrow.None;
+        if (hasPreview) {
+            startNextTurnPreview();
+        }
+    }
+
     private void stopNextTurnPreview() {
         mMonitorHandler.removeCallbacks(mNextPreviewAlternator);
         if (mShowingNextPreview) {
             mShowingNextPreview = false;
             sendCurrentArrow();
+        }
+    }
+
+    private volatile boolean mTurnBlinkActive = false;
+    private volatile boolean mTurnBlinkOnPhase = true;
+
+    private final Runnable mTurnBlinkTimer = new Runnable() {
+        @Override
+        public void run() {
+            if (!mTurnBlinkActive) {
+                return;
+            }
+            if (!shouldBlinkTurn()) {
+                stopTurnBlink(true, true);
+                return;
+            }
+            mTurnBlinkOnPhase = !mTurnBlinkOnPhase;
+            sendArrowFrame();
+            mMonitorHandler.postDelayed(this,
+                    mTurnBlinkOnPhase ? TurnBlink.ON_MS : TurnBlink.OFF_MS);
+        }
+    };
+
+    private boolean shouldBlinkTurn() {
+        boolean hasManeuver = mArrowTypeV2
+                ? mFoundArrowV2 != null && mFoundArrowV2 != ArrowV2.None
+                        && mFoundArrowV2 != ArrowV2.Convergence
+                : mFoundArrow != null && mFoundArrow != Arrow.None
+                        && mFoundArrow != Arrow.Convergence;
+        return TurnBlink.shouldBlink(mDistanceNum, mDistanceUnit, hasManeuver, mReroutingActive);
+    }
+
+    private void updateTurnBlinkState(boolean maneuverChanged) {
+        if (shouldBlinkTurn()) {
+            if (!mTurnBlinkActive) {
+                mTurnBlinkActive = true;
+                mTurnBlinkOnPhase = true;
+                suspendNextTurnPreview();
+                mMonitorHandler.removeCallbacks(mTurnBlinkTimer);
+                mMonitorHandler.postDelayed(mTurnBlinkTimer, TurnBlink.ON_MS);
+                logi("Turn blink start: " + currentArrowName()
+                        + " " + mDistanceNum + "/" + mDistanceUnit);
+            } else if (maneuverChanged) {
+                mTurnBlinkOnPhase = true;
+                mMonitorHandler.removeCallbacks(mTurnBlinkTimer);
+                mMonitorHandler.postDelayed(mTurnBlinkTimer, TurnBlink.ON_MS);
+            }
+        } else if (mTurnBlinkActive) {
+            stopTurnBlink(false, true);
+        }
+    }
+
+    private void stopTurnBlink(boolean restoreArrow, boolean resumePreview) {
+        if (!mTurnBlinkActive) {
+            return;
+        }
+        mTurnBlinkActive = false;
+        mTurnBlinkOnPhase = true;
+        mMonitorHandler.removeCallbacks(mTurnBlinkTimer);
+        logi("Turn blink stop");
+        if (restoreArrow) {
+            sendCurrentArrow();
+        }
+        if (resumePreview) {
+            resumeNextTurnPreview();
         }
     }
 
@@ -2172,6 +2277,16 @@ public class NotificationMonitor extends NotificationListenerService {
         }
     }
 
+    private void sendArrowFrame() {
+        if (mTurnBlinkActive && !mTurnBlinkOnPhase) {
+            if (sHud != null) {
+                sHud.setDirection(eOutAngle.AsDirection, eOutType.ArrowOnly, eOutAngle.AsDirection);
+            }
+        } else {
+            sendCurrentArrow();
+        }
+    }
+
     private boolean currentArrowChanged() {
         return mArrowTypeV2 ? mPreArrowV2 != mFoundArrowV2 : mPreArrowV1 != mFoundArrow;
     }
@@ -2243,9 +2358,10 @@ public class NotificationMonitor extends NotificationListenerService {
         // A maneuver change is more important than a distance tick. Send it before all other
         // fields so the final free Garmin packet slot cannot be consumed by the distance first.
         boolean arrowChanged = currentArrowChanged();
+        updateTurnBlinkState(arrowChanged);
         boolean arrowSendResult = false;
         if (arrowChanged) {
-            sendCurrentArrow();
+            sendArrowFrame();
             arrowSendResult = sHud != null && sHud.getSendResult();
             recordArrowSendResult(arrowSendResult);
         }
@@ -2311,7 +2427,7 @@ public class NotificationMonitor extends NotificationListenerService {
         // if same as last arrow, should be process, because GARMIN Hud will erase the arrow without data receive during sometime..
         //===================================================================================
         if (!arrowChanged) {
-            sendCurrentArrow();
+            sendArrowFrame();
             arrowSendResult = sHud != null && sHud.getSendResult();
             recordArrowSendResult(arrowSendResult);
         }
@@ -2513,9 +2629,10 @@ public class NotificationMonitor extends NotificationListenerService {
                 } else {
                     processNotification(sbn);
                 }
-            } else {
-                processNotification(sbn);
             }
+            // Unsupported packages are not queued at all: the single-thread
+            // parse executor has a small DiscardOldest queue, and chat/email
+            // bursts used to evict pending navigation parses from it.
         });
     }
 
