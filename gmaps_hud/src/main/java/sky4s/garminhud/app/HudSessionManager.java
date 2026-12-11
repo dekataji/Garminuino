@@ -29,6 +29,8 @@ public final class HudSessionManager {
     private final Set<HUDInterface.ConnectionCallback> mCallbacks = new CopyOnWriteArraySet<>();
     private HUDInterface mHud = new DummyHUD();
     private boolean mInitialized;
+    private volatile HUDInterface.ConnectionCallback.ConnectionState mLastState =
+            HUDInterface.ConnectionCallback.ConnectionState.DISCONNECTED;
 
     private HudSessionManager(Context context) {
         mAppContext = context.getApplicationContext();
@@ -75,6 +77,10 @@ public final class HudSessionManager {
     public void addConnectionCallback(HUDInterface.ConnectionCallback callback) {
         if (callback != null) {
             mCallbacks.add(callback);
+            // Replay the current state: subscribers that attach after the link
+            // came up (HudIdleClock, HudCompass) otherwise wait forever for a
+            // state change that already happened.
+            callback.onConnectionStateChange(mLastState);
         }
     }
 
@@ -109,6 +115,7 @@ public final class HudSessionManager {
         mHud = new DummyHUD();
         NotificationMonitor.updateHud(mHud);
         mInitialized = false;
+        dispatchConnectionState(HUDInterface.ConnectionCallback.ConnectionState.DISCONNECTED);
     }
 
     private boolean canUseBluetooth() {
@@ -120,6 +127,7 @@ public final class HudSessionManager {
     }
 
     private void dispatchConnectionState(HUDInterface.ConnectionCallback.ConnectionState state) {
+        mLastState = state;
         for (HUDInterface.ConnectionCallback callback : mCallbacks) {
             callback.onConnectionStateChange(state);
         }
