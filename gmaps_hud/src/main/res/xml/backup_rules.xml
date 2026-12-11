@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Pre-Android-12 backup rules; see data_extraction_rules.xml. -->
+<full-backup-content>
+    <exclude domain="file" path="navigation-diagnostics/" />
+</full-backup-content>
