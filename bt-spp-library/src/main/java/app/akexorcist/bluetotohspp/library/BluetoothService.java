@@ -173,16 +173,18 @@ public class BluetoothService {
 
     // Write to the ConnectedThread in an unsynchronized manner
     // out : The bytes to write
-    public void write(byte[] out) {
+    // Returns true only when the bytes were actually written to the socket.
+    public boolean write(byte[] out) {
         // Create temporary object
         ConnectedThread r;
         // Synchronize a copy of the ConnectedThread
         synchronized (this) {
-            if (mState != BluetoothState.STATE_CONNECTED) return;
+            if (mState != BluetoothState.STATE_CONNECTED) return false;
             r = mConnectedThread;
         }
+        if (r == null) return false;
         // Perform the write unsynchronized
-        r.write(out);
+        return r.write(out);
     }
 
     // Indicate that the connection attempt failed and notify the UI Activity
@@ -380,7 +382,7 @@ public class BluetoothService {
 
         // Write to the connected OutStream.
         // @param buffer  The bytes to write
-        public void write(byte[] buffer) {
+        public boolean write(byte[] buffer) {
             try {/*
                 byte[] buffer2 = new byte[buffer.length + 2];
                 for(int i = 0 ; i < buffer.length ; i++) 
@@ -391,7 +393,9 @@ public class BluetoothService {
                 // Share the sent message back to the UI Activity
                 mHandler.obtainMessage(BluetoothState.MESSAGE_WRITE
                         , -1, -1, buffer).sendToTarget();
+                return true;
             } catch (IOException e) { }
+            return false;
         }
 
         public void cancel() {
