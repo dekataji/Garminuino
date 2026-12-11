@@ -174,12 +174,17 @@ public class GarminHUD extends HUDAdapter {
             packet[x] = (byte) pBuf[x];
         }
 
+        if (!mConnected) {
+            // Not linked: BluetoothSPP would silently drop the bytes. Report the
+            // truth so callers' retry logic (NotificationMonitor) can act on it.
+            return false;
+        }
         if (mBt.isServiceAvailable()) {
             //judge service exist to avoid => app.akexorcist.bluetotohspp.library.BluetoothService.getState()' on a null object reference
             if (DEBUG) Log.d(TAG, "sendPacket: sending packet over BT");
-            mBt.send(packet, false);
+            return mBt.send(packet, false);
         }
-        return true;
+        return false;
     }
 
     @Override
@@ -269,13 +274,14 @@ public class GarminHUD extends HUDAdapter {
 
     @Override
     public void clearTime() {
+        // Same 9-element layout as setTime(); a shorter packet shifts the fields.
         char[] arr = {(char) 0x05,
                 0x00,
                 0, 0,
                 0x00,
                 0, 0,
                 0x00,
-        };
+                0x00};
         sendToHud(arr);
     }
 
@@ -315,12 +321,15 @@ public class GarminHUD extends HUDAdapter {
 
     @Override
     public void setRemainingDistance(float nDist, eUnits unit) {
-        // not supported
+        // Not supported by the HUD protocol. Record honestly that nothing was
+        // sent instead of leaving the previous packet's result in place.
+        mSendResult = false;
     }
 
     @Override
     public void clearRemainingDistance() {
-        // not supported
+        // Not supported; see setRemainingDistance.
+        mSendResult = false;
     }
 
     @Override
@@ -499,10 +508,17 @@ public class GarminHUD extends HUDAdapter {
     @Override
     public void disconnect() {
         if (DEBUG) Log.d(TAG, "disconnect()");
+        boolean wasConnected = mConnected;
         mDisconnectRequested = true;
+        mConnected = false;
+        mSendResult = false;
         mReconnectHandler.removeCallbacks(mReconnectRunnable);
         mBt.stopAutoConnect();
         mBt.stopService();
+        if (wasConnected && mConnectionCallback != null) {
+            mConnectionCallback.onConnectionStateChange(
+                    ConnectionCallback.ConnectionState.DISCONNECTED);
+        }
     }
 
     private void prepareDirectReconnect() {
@@ -532,7 +548,14 @@ public class GarminHUD extends HUDAdapter {
         String address = getBindAddress();
         if (address == null) {
             String name = getBindName();
-            if (name != null) mBt.autoConnect(name);
+            if (name != null) {
+                mBt.autoConnect(name);
+                // autoConnect() never calls back when no paired device matches
+                // the name; keep a fallback attempt scheduled. attemptReconnect()
+                // is a no-op once mConnected, so this stops on success.
+                scheduleReconnect();
+            }
+            // Nothing saved at all: pairing is a user action, do not poll forever.
             return;
         }
 
