@@ -100,6 +100,10 @@
     <string name="hud_service_channel">HUD connection</string>
     <string name="hud_service_title">Garminuino is active</string>
     <string name="hud_service_description">Maintaining the HUD connection in the background</string>
+    <string name="nls_alert_channel">Access alerts</string>
+    <string name="nls_alert_channel_description">Alerts when Garminuino loses the access it needs to read navigation</string>
+    <string name="nls_alert_title">Notification access lost</string>
+    <string name="nls_alert_text">Garminuino can\'t read navigation without notification access. Tap to re-enable it.</string>
     <string name="location_service_channel">Speed location</string>
     <string name="location_service_title">Speed display is active</string>
     <string name="location_service_description">Reading GPS speed for the HUD in the background</string>
