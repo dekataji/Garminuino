@@ -16,8 +16,10 @@ public class DummyHUD extends HUDAdapter {
 
     @Override
     public void registerConnectionCallback(ConnectionCallback callback) {
-        // dummy implementation is always connected
-        callback.onConnectionStateChange(ConnectionCallback.ConnectionState.CONNECTED);
+        // The dummy is a placeholder for "no real HUD": it is never connected.
+        // Reporting CONNECTED here made the UI claim a live link when Bluetooth
+        // permission was missing and no device existed.
+        callback.onConnectionStateChange(ConnectionCallback.ConnectionState.DISCONNECTED);
     }
 
     @Override
@@ -42,7 +44,8 @@ public class DummyHUD extends HUDAdapter {
 
     @Override
     public boolean getSendResult() {
-        return true;
+        // Nothing is ever sent through the dummy.
+        return false;
     }
 
     @Override
