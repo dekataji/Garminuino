@@ -2,7 +2,7 @@
 
     <!-- OLED dark base: forces dark mode for night-driving use.
          ui-ux-pro-max dark-mode-oled: deep black #000000, no white backgrounds. -->
-    <style name="AppTheme.Base" parent="Theme.AppCompat.DayNight.NoActionBar">
+    <style name="AppTheme.Base" parent="Theme.MaterialComponents.DayNight.NoActionBar">
         <item name="windowActionBar">false</item>
         <item name="android:windowNoTitle">true</item>
         <item name="android:windowBackground">@color/oled_background</item>
