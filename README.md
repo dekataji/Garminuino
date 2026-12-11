@@ -36,6 +36,7 @@ This project is a modernized fork of the original [Garminuino](https://github.co
 - Lane guidance with up to six lanes.
 - Text-based lane guidance parsed from Google Maps notifications ("Use the left 2 lanes"), shown even with the screen off.
 - Next-turn preview: compound instructions ("Turn left, then turn right") alternate the HUD arrow between the current and next manoeuvre.
+- Near-turn blink: at 100 m or less to the manoeuvre, the HUD arrow blinks (700 ms on, 300 ms off). Next-turn preview pauses during the blink.
 - Idle clock: the HUD shows the current time whenever it is connected but no navigation is active.
 - Automatic Bluetooth connection to the previously used Garmin HUD.
 - Automatic reconnection after the HUD is disconnected and becomes available again.
