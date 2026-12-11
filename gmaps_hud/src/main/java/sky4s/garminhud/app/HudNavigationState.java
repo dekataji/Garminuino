@@ -48,19 +48,34 @@ public final class HudNavigationState {
     }
 
     public static void setOsmSpeedLimit(int speedLimitKmh) {
+        setOsmSpeedLimit(speedLimitKmh, System.currentTimeMillis());
+    }
+
+    /**
+     * Records an OSM limit with the time the data was FETCHED. Deliveries of
+     * cached data must pass the original fetch time: stamping "now" on every
+     * re-delivery (the provider re-delivers its cache on every GPS tick)
+     * meant the freshness window never expired while GPS was running.
+     * Older-or-equal stamps are ignored so a stale cache cannot resurrect.
+     */
+    public static synchronized void setOsmSpeedLimit(int speedLimitKmh, long fetchedAtMs) {
+        if (fetchedAtMs <= osmSpeedLimitUpdatedAt) {
+            return;
+        }
         if (speedLimitKmh <= 0) {
-            clearOsmSpeedLimit();
+            osmSpeedLimit = -1;
+            osmSpeedLimitUpdatedAt = fetchedAtMs;
             return;
         }
         osmSpeedLimit = speedLimitKmh;
-        osmSpeedLimitUpdatedAt = System.currentTimeMillis();
+        osmSpeedLimitUpdatedAt = fetchedAtMs;
     }
 
     public static int getFreshOsmSpeedLimit() {
         return getFreshOsmSpeedLimit(System.currentTimeMillis());
     }
 
-    static int getFreshOsmSpeedLimit(long now) {
+    static synchronized int getFreshOsmSpeedLimit(long now) {
         int limit = osmSpeedLimit;
         if (limit <= 0 || now - osmSpeedLimitUpdatedAt > OSM_SPEED_LIMIT_MAX_AGE_MS) {
             return -1;
@@ -68,25 +83,33 @@ public final class HudNavigationState {
         return limit;
     }
 
-    public static void clearOsmSpeedLimit() {
+    public static synchronized void clearOsmSpeedLimit() {
         osmSpeedLimit = -1;
         osmSpeedLimitUpdatedAt = 0L;
     }
 
     public static void setSpeedCameraAhead(boolean ahead) {
+        setSpeedCameraAhead(ahead, System.currentTimeMillis());
+    }
+
+    /** Timestamped variant; see {@link #setOsmSpeedLimit(int, long)}. */
+    public static synchronized void setSpeedCameraAhead(boolean ahead, long fetchedAtMs) {
+        if (fetchedAtMs <= speedCameraUpdatedAt) {
+            return;
+        }
         speedCameraAhead = ahead;
-        speedCameraUpdatedAt = System.currentTimeMillis();
+        speedCameraUpdatedAt = fetchedAtMs;
     }
 
     public static boolean isFreshSpeedCameraAhead() {
         return isFreshSpeedCameraAhead(System.currentTimeMillis());
     }
 
-    static boolean isFreshSpeedCameraAhead(long now) {
+    static synchronized boolean isFreshSpeedCameraAhead(long now) {
         return speedCameraAhead && now - speedCameraUpdatedAt <= SPEED_CAMERA_MAX_AGE_MS;
     }
 
-    public static void clearSpeedCamera() {
+    public static synchronized void clearSpeedCamera() {
         speedCameraAhead = false;
         speedCameraUpdatedAt = 0L;
     }
