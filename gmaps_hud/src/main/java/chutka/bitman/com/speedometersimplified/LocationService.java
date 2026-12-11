@@ -26,7 +26,6 @@ import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.ServiceCompat;
 import androidx.core.content.ContextCompat;
-import androidx.core.content.ContextCompat;
 
 import com.google.android.gms.location.FusedLocationProviderClient;
 import com.google.android.gms.location.LocationCallback;
@@ -49,8 +48,6 @@ public class LocationService extends Service {
     private static final int NOTIFICATION_ID = 1002;
     private static final long UPDATE_INTERVAL_MS = 1000L;
     private static final AtomicBoolean sStartRequested = new AtomicBoolean(false);
-
-    public static double speed;
 
     private final IBinder mBinder = new LocalBinder();
     private FusedLocationProviderClient mLocationClient;
@@ -116,16 +113,27 @@ public class LocationService extends Service {
             // Refresh OSM road data in the background; results land in
             // HudNavigationState on the provider thread. Failures keep the last
             // known values, so this never crashes the service.
-            OsmRoadDataProvider.getInstance().query(
-                    location.getLatitude(), location.getLongitude(), data -> {
-                        if (data == null) {
-                            return;
-                        }
-                        if (data.speedLimitKmh != null) {
-                            HudNavigationState.setOsmSpeedLimit(data.speedLimitKmh);
-                        }
-                        HudNavigationState.setSpeedCameraAhead(data.speedCameraAhead);
-                    });
+            // Privacy: precise GPS leaves the device for Overpass only while a
+            // feature that consumes road data is enabled. Turning both the
+            // overspeed alert and the speed-camera alert off stops the queries.
+            if (mOverspeedAlert || mSpeedCameraAlerts) {
+                double bearing = location.hasBearing() ? location.getBearing() : Double.NaN;
+                OsmRoadDataProvider.getInstance().query(
+                        location.getLatitude(), location.getLongitude(), bearing, data -> {
+                            if (data == null) {
+                                return;
+                            }
+                            // Stamp with the FETCH time, not the delivery time:
+                            // the provider re-delivers its cache on every tick,
+                            // and re-stamping made stale data immortal.
+                            if (data.speedLimitKmh != null) {
+                                HudNavigationState.setOsmSpeedLimit(
+                                        data.speedLimitKmh, data.fetchedAtMs);
+                            }
+                            HudNavigationState.setSpeedCameraAhead(
+                                    data.speedCameraAhead, data.fetchedAtMs);
+                        });
+            }
 
             HUDInterface hud = HudSessionManager.getInstance(LocationService.this).getHud();
             // Limit priority: fresh OSM lookup first, then AutoMapa screen OCR.
