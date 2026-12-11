@@ -19,7 +19,6 @@ import sky4s.garminhud.hud.HUDInterface;
  * SharedPreferences (option_auto_connect / option_idle_clock, default on).
  */
 public final class HudIdleClock {
-    private static final long TICK_MS = 30_000L;
 
     private final Context mAppContext;
     private final Handler mHandler = new Handler(Looper.getMainLooper());
@@ -34,7 +33,10 @@ public final class HudIdleClock {
         public void run() {
             sendClockIfIdle();
             if (mRunning) {
-                mHandler.postDelayed(this, TICK_MS);
+                // Re-align every tick to the next minute boundary; a flat
+                // interval drifts off the minute and wastes packet slots.
+                long now = System.currentTimeMillis();
+                mHandler.postDelayed(this, 60_000L - (now % 60_000L));
             }
         }
     };
