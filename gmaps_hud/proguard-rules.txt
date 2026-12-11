@@ -1,0 +1,4 @@
+# Garminuino ProGuard/R8 rules.
+# Referenced from build.gradle (release). AGP 9 fails the build when a
+# declared proguard file is missing (android.proguard.failOnMissingFiles),
+# so this file must exist even while minifyEnabled stays false.
