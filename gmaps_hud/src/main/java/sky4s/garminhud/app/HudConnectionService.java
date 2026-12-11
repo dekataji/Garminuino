@@ -5,10 +5,14 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.IBinder;
+import android.provider.Settings;
+import android.service.notification.NotificationListenerService;
+import android.text.TextUtils;
 import android.util.Log;
 
 import androidx.annotation.Nullable;
@@ -20,7 +24,10 @@ public class HudConnectionService extends Service {
     private static final String TAG = HudConnectionService.class.getSimpleName();
     private static final String CHANNEL_ID = "hud_connection";
     private static final int NOTIFICATION_ID = 1001;
+    private static final String NLS_ALERT_CHANNEL_ID = "nls_alert";
+    private static final int NLS_ALERT_NOTIFICATION_ID = 1002;
     private static volatile boolean sRunning;
+    private static volatile boolean sNlsAlertShown;
     private HudIdleClock mIdleClock;
     private HudCompass mCompass;
 
@@ -46,14 +53,41 @@ public class HudConnectionService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        sRunning = true;
         createNotificationChannel();
 
-        ServiceCompat.startForeground(
-                this,
-                NOTIFICATION_ID,
-                createNotification(),
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+        try {
+            ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    createNotification(),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+        } catch (RuntimeException exception) {
+            // Android 14+ throws SecurityException here when BLUETOOTH_CONNECT
+            // is not held at promotion time (e.g. revoked before a boot start).
+            // Degrade instead of crashing the process; sRunning stays false so
+            // clients know the service is not up and can retry later.
+            Log.w(TAG, "HUD foreground promotion was rejected", exception);
+            stopSelf();
+            return;
+        }
+        sRunning = true;
+
+        // The grant can be revoked while the app is in the background and
+        // navigation then fails silently: the listener receives nothing and
+        // MainActivity's dialog never runs because the activity is never
+        // opened. Surface it here, at service start, as a tappable alert.
+        maybeAlertNotificationAccessLost(this);
+
+        // The grant can also be ON while the listener is not actually bound:
+        // after the app is killed the system sometimes never rebinds it, and
+        // the only manual cure is toggling the access off and on again.
+        // Do the same thing automatically: requestRebind() forces a fresh
+        // bind, exactly what the toggle does.
+        if (isNotificationListenerEnabled(this)
+                && !NotificationMonitor.isListenerConnected()) {
+            NotificationListenerService.requestRebind(
+                    new ComponentName(this, NotificationMonitor.class));
+        }
 
         HudSessionManager.getInstance(this).initialize();
 
@@ -133,5 +167,68 @@ public class HudConnectionService extends Service {
                 NotificationManager.IMPORTANCE_LOW);
         channel.setDescription(getString(R.string.hud_service_description));
         getSystemService(NotificationManager.class).createNotificationChannel(channel);
+    }
+
+    /** Same grant check as MainActivity: is this app in the enabled notification listeners? */
+    static boolean isNotificationListenerEnabled(Context context) {
+        String pkgName = context.getPackageName();
+        String flat = Settings.Secure.getString(context.getContentResolver(),
+                "enabled_notification_listeners");
+        if (!TextUtils.isEmpty(flat)) {
+            for (String name : flat.split(":")) {
+                ComponentName cn = ComponentName.unflattenFromString(name);
+                if (cn != null && TextUtils.equals(pkgName, cn.getPackageName())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Post a high-priority alert that opens the notification-listener settings
+     * when the grant is gone. At most once per process, so a sticky service
+     * restart loop cannot spam it. If POST_NOTIFICATIONS was never granted
+     * the post is silently dropped and the MainActivity dialog remains the
+     * backstop; it never throws.
+     */
+    static void maybeAlertNotificationAccessLost(Context context) {
+        if (isNotificationListenerEnabled(context) || sNlsAlertShown) {
+            return;
+        }
+        sNlsAlertShown = true;
+        createNlsAlertChannel(context);
+        Intent settingsIntent = new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        PendingIntent settings = PendingIntent.getActivity(
+                context, 0, settingsIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification alert = new NotificationCompat.Builder(context, NLS_ALERT_CHANNEL_ID)
+                .setSmallIcon(R.mipmap.ic_notification_foreground)
+                .setContentTitle(context.getString(R.string.nls_alert_title))
+                .setContentText(context.getString(R.string.nls_alert_text))
+                .setContentIntent(settings)
+                .setAutoCancel(true)
+                .setOnlyAlertOnce(true)
+                .setCategory(NotificationCompat.CATEGORY_STATUS)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .build();
+        context.getSystemService(NotificationManager.class)
+                .notify(NLS_ALERT_NOTIFICATION_ID, alert);
+    }
+
+    /** Drop a stale access-lost alert once the listener is bound again. */
+    static void clearNotificationAccessAlert(Context context) {
+        sNlsAlertShown = false;
+        context.getSystemService(NotificationManager.class).cancel(NLS_ALERT_NOTIFICATION_ID);
+    }
+
+    private static void createNlsAlertChannel(Context context) {
+        NotificationChannel channel = new NotificationChannel(
+                NLS_ALERT_CHANNEL_ID,
+                context.getString(R.string.nls_alert_channel),
+                NotificationManager.IMPORTANCE_HIGH);
+        channel.setDescription(context.getString(R.string.nls_alert_channel_description));
+        context.getSystemService(NotificationManager.class).createNotificationChannel(channel);
     }
 }
