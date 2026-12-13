@@ -18,10 +18,12 @@ import android.graphics.drawable.Icon;
 import android.os.Bundle;
 import android.os.Build;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Message;
 import android.os.Parcel;
 import android.os.Parcelable;
+import android.os.SystemClock;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 import android.text.SpannableString;
@@ -39,11 +41,6 @@ import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.List;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.RejectedExecutionHandler;
-import java.util.concurrent.ThreadPoolExecutor;
-import java.util.concurrent.TimeUnit;
 
 import sky4s.garminhud.Arrow;
 import sky4s.garminhud.ArrowImage;
@@ -134,8 +131,24 @@ public class NotificationMonitor extends NotificationListenerService {
     private volatile int mLastArrivalHours = -1;
     private volatile int mLastArrivalMinutes = -1;
 
-    private ExecutorService mExecutor;
-    private RejectedExecutionHandler mRejectHandler = new ThreadPoolExecutor.DiscardOldestPolicy();
+    // Latest-only parse mailbox: a burst replaces the pending update for the
+    // same source instead of queueing stale maneuvers behind the current one.
+    private final LatestOnlyMailbox<String, PendingNotification> mParseMailbox =
+            new LatestOnlyMailbox<>();
+    private Thread mParseThread;
+    private volatile boolean mParseWorkerRunning;
+
+    private static final class PendingNotification {
+        final StatusBarNotification notification;
+        final long receivedAtMs;
+        final long queuedAtMs;
+
+        PendingNotification(StatusBarNotification notification, long receivedAtMs) {
+            this.notification = notification;
+            this.receivedAtMs = receivedAtMs;
+            this.queuedAtMs = System.currentTimeMillis();
+        }
+    }
 
     private static void logi(String msg) {
         Log.i(TAG, msg);
@@ -208,7 +221,7 @@ public class NotificationMonitor extends NotificationListenerService {
         return mode;
     }
 
-    private static NotificationMonitor sStaticInstance;
+    private static volatile NotificationMonitor sStaticInstance;
 
     public static NotificationMonitor getInstance() {
         return sStaticInstance;
@@ -223,6 +236,24 @@ public class NotificationMonitor extends NotificationListenerService {
 
     public static boolean isListenerConnected() {
         return sListenerConnected;
+    }
+
+    /**
+     * Probe the real system binding. The connected flag alone can stay true
+     * when the system drops the binding without a disconnect callback.
+     * getActiveNotifications() needs the live binding. It returns null or
+     * throws when the listener is not bound.
+     */
+    public static boolean isListenerHealthy() {
+        NotificationMonitor instance = sStaticInstance;
+        if (instance == null || !sListenerConnected) {
+            return false;
+        }
+        try {
+            return instance.getActiveNotifications() != null;
+        } catch (RuntimeException exception) {
+            return false;
+        }
     }
 
     @Override
@@ -242,15 +273,10 @@ public class NotificationMonitor extends NotificationListenerService {
                 ? getCacheDir().getAbsolutePath()
                 : getExternalCacheDir().getAbsolutePath() + "/screenshots/";
         new File(mImageDir).mkdirs();
-        // Ensure queue notifications are around 1 second old.
-        // Floor the size: before Bluetooth init sHud is a DummyHUD reporting
-        // 1 update/sec, which would make this queue 1-deep and let any burst
-        // silently evict a pending navigation parse.
-        final int maxQueueSize = Math.max(6, sHud != null ? sHud.getMaxUpdatesPerSecond() : 6);
-        mExecutor = new ThreadPoolExecutor(1, 1,
-                0L, TimeUnit.MILLISECONDS,
-                new LinkedBlockingQueue<>(maxQueueSize),
-                mRejectHandler);
+        mParseWorkerRunning = true;
+        mParseThread = new Thread(this::parseWorkerLoop, "navigation-parse");
+        mParseThread.setDaemon(true);
+        mParseThread.start();
 
         logi("onCreate...");
         mMonitorHandler.sendMessage(mMonitorHandler.obtainMessage(EVENT_UPDATE_CURRENT_NOS));
@@ -267,6 +293,9 @@ public class NotificationMonitor extends NotificationListenerService {
 
         //========================================================================================
         sStaticInstance = this;
+        mBlinkThread = new HandlerThread("turn-blink");
+        mBlinkThread.start();
+        mBlinkHandler = new Handler(mBlinkThread.getLooper());
         mPostman = MainActivityPostman.toMainActivityInstance(this, getString(R.string.broadcast_sender_notification_monitor));
 
         // Autolaunch when Google Maps / AutoMapa is opened (foreground detection
@@ -306,8 +335,12 @@ public class NotificationMonitor extends NotificationListenerService {
         mMonitorHandler.removeCallbacks(mRetryArrowUpdate);
         mMonitorHandler.removeCallbacks(mRetryDistanceUpdate);
         mMonitorHandler.removeCallbacks(mNextPreviewAlternator);
-        mMonitorHandler.removeCallbacks(mTurnBlinkTimer);
-        mTurnBlinkActive = false;
+        stopTurnBlink(false, false);
+        if (mBlinkThread != null) {
+            mBlinkThread.quitSafely();
+            mBlinkThread = null;
+            mBlinkHandler = null;
+        }
         stopEtaCycler();
         stopNavDisplayWatchdog();
         if (mMapsForegroundWatcher != null) {
@@ -317,8 +350,11 @@ public class NotificationMonitor extends NotificationListenerService {
         if (mMsgReceiver != null) {
             unregisterReceiver(mMsgReceiver);
         }
-        if (mExecutor != null) {
-            mExecutor.shutdown();
+        mParseWorkerRunning = false;
+        mParseMailbox.close();
+        if (mParseThread != null) {
+            mParseThread.interrupt();
+            mParseThread = null;
         }
         sStaticInstance = null;
         sListenerConnected = false;
@@ -329,6 +365,7 @@ public class NotificationMonitor extends NotificationListenerService {
     public void onListenerConnected() {
         super.onListenerConnected();
         sListenerConnected = true;
+        HealthState.listenerConnected(SystemClock.elapsedRealtime());
         HudConnectionService.clearNotificationAccessAlert(this);
         NavigationDiagnostics.recordLifecycle(this, "notification_listener_connected");
         sHud = HudSessionManager.getInstance(this).getHud();
@@ -351,6 +388,9 @@ public class NotificationMonitor extends NotificationListenerService {
             if (!isSupportedNavigation(notification)) continue;
 
             sActiveNavigationPackage = notification.getPackageName();
+            HealthState.navigationReceipt(notification.getPackageName(),
+                    SystemClock.elapsedRealtime());
+            HealthState.navigationActive(true, notification.getPackageName());
             mMonitorHandler.removeCallbacks(mStopNavigationSession);
             boolean sessionStartRequested = startNavigationSessionIfEnabled();
             if (sessionStartRequested) {
@@ -369,9 +409,10 @@ public class NotificationMonitor extends NotificationListenerService {
     public void onListenerDisconnected() {
         super.onListenerDisconnected();
         sListenerConnected = false;
+        HealthState.listenerDisconnected(SystemClock.elapsedRealtime());
         stopTurnBlink(false, false);
         NavigationDiagnostics.recordLifecycle(this, "notification_listener_disconnected");
-        requestRebind(new android.content.ComponentName(this, NotificationMonitor.class));
+        HudConnectionService.requestListenerRebind(this, "disconnect");
         // A revoke unbinds the listener: surface it now instead of failing
         // silently until the user opens the app. A plain service kill keeps
         // the grant, so this only fires when access is actually gone.
@@ -386,11 +427,44 @@ public class NotificationMonitor extends NotificationListenerService {
 
 
     private void processNotification(StatusBarNotification sbn) {
-        if (null == mExecutor) {
+        processNotification(sbn, System.currentTimeMillis());
+    }
+
+    private void processNotification(StatusBarNotification sbn, long receivedAtMs) {
+        if (sbn == null || !mParseWorkerRunning) {
             return;
         }
-        // Parsing a notification may be slow, do this in the background
-        mExecutor.execute(() -> {
+        mParseMailbox.offer(sbn.getPackageName(),
+                new PendingNotification(sbn, receivedAtMs));
+    }
+
+    private void parseWorkerLoop() {
+        while (mParseWorkerRunning) {
+            PendingNotification pending;
+            try {
+                pending = mParseMailbox.take();
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            if (pending == null) {
+                return;
+            }
+            long parseStartMs = System.currentTimeMillis();
+            try {
+                parsePendingNotification(pending.notification);
+            } catch (RuntimeException exception) {
+                HealthState.parseFailure(SystemClock.elapsedRealtime());
+                Log.e(TAG, "Navigation notification parse failed", exception);
+            } finally {
+                NavigationDiagnostics.recordTiming(this, "notification_parse",
+                        pending.notification.getPackageName(), pending.receivedAtMs,
+                        pending.queuedAtMs, parseStartMs, System.currentTimeMillis());
+            }
+        }
+    }
+
+    private void parsePendingNotification(StatusBarNotification sbn) {
             mPostman.addBooleanExtra(getString(R.string.notify_catched), true);
             mPostman.sendIntent2MainActivity();
 
@@ -412,17 +486,7 @@ public class NotificationMonitor extends NotificationListenerService {
                         mNotifySource = 2;
                         parseAutoMapaNotification(notification);
                         break;
-                    /*case OSMAND_PACKAGE_NAME:
-                        parseOsmandNotification(notification);
-                        break;
-                    case SYGIC_PACKAGE_NAME:
-                        parseSygicNotification(notification);
-                        break;
-                    */
                     default:
-//                        String notifyMessage = "No gmaps' notification!?!?" + " (found: " + packageName + ")";
-//                        mPostman.addStringExtra(getString(R.string.notify_msg), notifyMessage);
-//                        mPostman.sendIntent2MainActivity();
                         break;
                 }
             } else {
@@ -434,7 +498,6 @@ public class NotificationMonitor extends NotificationListenerService {
                 mPostman.addStringExtra(getString(R.string.notify_msg), notifyMessage);
                 mPostman.sendIntent2MainActivity();
             }
-        });
     }
 
     private void parseSygicNotification(Notification notification) {
@@ -525,6 +588,7 @@ public class NotificationMonitor extends NotificationListenerService {
         }
 
         if (!parseResult) {
+            HealthState.parseFailure(SystemClock.elapsedRealtime());
             mPostman.addBooleanExtra(getString(R.string.notify_parse_failed), true);
             mPostman.addBooleanExtra(getString(R.string.gmaps_notify_catched), true);
             mPostman.addBooleanExtra(getString(R.string.is_in_navigation), false);
@@ -533,6 +597,8 @@ public class NotificationMonitor extends NotificationListenerService {
             String notifyMessage = "Notify parsing failed. " + (noViewsSituation ? "(non-SDK interface restrictions)" : "");
             mPostman.addStringExtra(getString(R.string.notify_msg), notifyMessage);
         } else {
+            HealthState.parseSuccess(SystemClock.elapsedRealtime());
+            HealthState.navigationActive(true, sActiveNavigationPackage);
             mPostman.addBooleanExtra(getString(R.string.notify_parse_failed), false);
             mPostman.addBooleanExtra(getString(R.string.gmaps_notify_catched), true);
             mPostman.addBooleanExtra(getString(R.string.is_in_navigation), mIsNavigating);
@@ -555,6 +621,11 @@ public class NotificationMonitor extends NotificationListenerService {
         mIsNavigating = notification != null
                 && (notification.flags & Notification.FLAG_ONGOING_EVENT) != 0
                 && hasGuidance;
+        if (!mIsNavigating) {
+            // Guidance ended or never started. A near-turn blink must not
+            // keep running on the last parsed distance.
+            stopTurnBlink(false, false);
+        }
         if (mIsNavigating) {
             startNavDisplayWatchdog();
             if (result.rerouting) {
@@ -566,6 +637,12 @@ public class NotificationMonitor extends NotificationListenerService {
             }
         }
 
+        if (hasGuidance) {
+            HealthState.parseSuccess(SystemClock.elapsedRealtime());
+        } else {
+            HealthState.parseFailure(SystemClock.elapsedRealtime());
+        }
+        HealthState.navigationActive(mIsNavigating, AUTOMAPA_PACKAGE_NAME);
         mPostman.addBooleanExtra(getString(R.string.notify_parse_failed), !mIsNavigating);
         mPostman.addBooleanExtra(getString(R.string.gmaps_notify_catched), mIsNavigating);
         mPostman.addBooleanExtra(getString(R.string.is_in_navigation), mIsNavigating);
@@ -824,6 +901,7 @@ public class NotificationMonitor extends NotificationListenerService {
             }
             //can update to garmin hud
             if (0 != updateCount && inNavigation) {
+                mLastNavigationUpdateMs = System.currentTimeMillis();
                 updateHudInformation();
             }
             return validActionCount != 0;
@@ -1019,7 +1097,8 @@ public class NotificationMonitor extends NotificationListenerService {
         mPostman.sendIntent2MainActivity();
     }
 
-    private boolean mIsNavigating = false;
+    private volatile boolean mIsNavigating = false;
+    private volatile long mLastNavigationUpdateMs = 0L;
     private boolean mSuppressAutoStartUntilNavigationEnds;
     private static volatile String sActiveNavigationPackage;
 
@@ -1040,10 +1119,9 @@ public class NotificationMonitor extends NotificationListenerService {
      */
     private void clearStaleCustomLane(String newManeuver) {
         if (mCustomLaneManeuver != null && !mCustomLaneManeuver.equals(newManeuver)) {
-            if (sHud != null) {
-                sHud.setLanes((char) 0, (char) 0);
+            if (sHud != null && sHud.setLanes((char) 0, (char) 0)) {
+                mCustomLaneManeuver = null;
             }
-            mCustomLaneManeuver = null;
         }
     }
 
@@ -1054,6 +1132,7 @@ public class NotificationMonitor extends NotificationListenerService {
 
         mIsNavigating = false;
         sActiveNavigationPackage = null;
+        HealthState.navigationActive(false, null);
         HudNavigationState.clearAutoMapaSpeedLimit();
         mSuppressAutoStartUntilNavigationEnds = false;
         stopTurnBlink(false, false);
@@ -1063,8 +1142,8 @@ public class NotificationMonitor extends NotificationListenerService {
         mReroutingActive = false;
         mNextManeuver = Arrow.None;
         mNextManeuverV2 = ArrowV2.None;
-        if (sHud != null && (mLastTextLaneOutline != -1 || mCustomLaneManeuver != null)) {
-            sHud.setLanes((char) 0, (char) 0);
+        if (sHud != null && (mLastTextLaneOutline != -1 || mCustomLaneManeuver != null)
+                && sHud.setLanes((char) 0, (char) 0)) {
             mLastTextLaneOutline = -1;
             mLastTextLaneArrow = -1;
             mCustomLaneManeuver = null;
@@ -1306,6 +1385,7 @@ public class NotificationMonitor extends NotificationListenerService {
             mDistanceUnit = "m";
         }
 
+        mLastNavigationUpdateMs = System.currentTimeMillis();
         setParsedManeuver(result.maneuver);
         setParsedNextManeuver(result.nextManeuver);
         mRoundaboutExit = result.roundaboutExit;
@@ -1344,22 +1424,22 @@ public class NotificationMonitor extends NotificationListenerService {
      * roundabout/flag overlays.</p>
      */
     private void handleRerouting() {
-        boolean wasBlinking = mTurnBlinkActive;
+        boolean wasBlinking = isTurnBlinkActive();
         stopTurnBlink(false, false);
         if (!mRerouteIndicatorEnabled) {
             if (wasBlinking) {
-                sendCurrentArrow();
+                sendCurrentArrow(false);
             }
             return;
         }
         if (mReroutingActive) {
             return;
         }
-        mReroutingActive = true;
-        if (sHud != null) {
-            sHud.setDirection(eOutAngle.AsDirection, eOutType.ArrowOnly, eOutAngle.AsDirection);
-        }
-        Log.i(TAG, "Rerouting: showing neutral HUD state");
+        // Cache only after the blank-arrow packet lands. A dropped packet
+        // must repeat on the next rerouting notification.
+        mReroutingActive = sHud != null && sHud.setDirection(
+                eOutAngle.AsDirection, eOutType.ArrowOnly, eOutAngle.AsDirection);
+        Log.i(TAG, "Rerouting: showing neutral HUD state sent=" + mReroutingActive);
     }
 
     private void setParsedManeuver(Arrow maneuver) {
@@ -1409,19 +1489,21 @@ public class NotificationMonitor extends NotificationListenerService {
         if (guidance != null && guidance.hasRecommendation()) {
             if (guidance.outlineMask != mLastTextLaneOutline
                     || guidance.arrowMask != mLastTextLaneArrow) {
-                sHud.setLanes((char) guidance.arrowMask, (char) guidance.outlineMask);
-                mLastTextLaneOutline = guidance.outlineMask;
-                mLastTextLaneArrow = guidance.arrowMask;
-                logi("Text lane guidance sent: outline=0x"
-                        + Integer.toHexString(guidance.outlineMask)
-                        + " arrow=0x" + Integer.toHexString(guidance.arrowMask));
+                if (sHud.setLanes((char) guidance.arrowMask, (char) guidance.outlineMask)) {
+                    mLastTextLaneOutline = guidance.outlineMask;
+                    mLastTextLaneArrow = guidance.arrowMask;
+                    logi("Text lane guidance sent: outline=0x"
+                            + Integer.toHexString(guidance.outlineMask)
+                            + " arrow=0x" + Integer.toHexString(guidance.arrowMask));
+                }
             }
         } else if (mLastTextLaneOutline != -1) {
             // Lane hint gone (maneuver changed): clear only if we were the last text sender,
             // so we never stomp a live screen-detector state with no information.
-            sHud.setLanes((char) 0, (char) 0);
-            mLastTextLaneOutline = -1;
-            mLastTextLaneArrow = -1;
+            if (sHud.setLanes((char) 0, (char) 0)) {
+                mLastTextLaneOutline = -1;
+                mLastTextLaneArrow = -1;
+            }
         }
     }
 
@@ -1669,9 +1751,9 @@ public class NotificationMonitor extends NotificationListenerService {
 
     private Arrow mPreArrowV1 = Arrow.None;
     /** Maneuver name that last set a custom lane pattern, or null. */
-    void updateArrow(Arrow arrow) {
+    boolean updateArrow(Arrow arrow, boolean directionOnly) {
         if (null == sHud) {
-            return;
+            return false;
         }
         if (mPreArrowV1 != arrow) {
             mPreArrowV1 = arrow;
@@ -1680,172 +1762,175 @@ public class NotificationMonitor extends NotificationListenerService {
         clearStaleCustomLane(arrow.name());
         ManeuverCustomizer.Override customOv = ManeuverCustomizer.getOverride(this, arrow.name());
         if (customOv != null) {
-            if (customOv.laneMask >= 0) {
+            boolean sent = ManeuverCustomizer.applyOverride(
+                    this, arrow.name(), sHud, directionOnly);
+            if (sent && !directionOnly && customOv.laneMask >= 0) {
                 mCustomLaneManeuver = arrow.name();
             }
-            ManeuverCustomizer.applyOverride(this, arrow.name(), sHud);
-            return;
+            return sent;
         }
+        boolean sent = false;
         switch (arrow) {
             case Arrivals:
-                sHud.setDirection(eOutAngle.Straight, eOutType.RightFlag, eOutAngle.AsDirection);
+                sent = sHud.setDirection(eOutAngle.Straight, eOutType.RightFlag, eOutAngle.AsDirection);
                 break;
 
             case ArrivalsLeft:
                 // Side of road shown as a plain arrow (ArrowOnly) instead of the
                 // unreliable text-field glyph: unmistakable left indication.
-                sHud.setDirection(eOutAngle.Left, eOutType.ArrowOnly, eOutAngle.AsDirection);
+                sent = sHud.setDirection(eOutAngle.Left, eOutType.ArrowOnly, eOutAngle.AsDirection);
                 break;
 
             case ArrivalsRight:
                 // Side of road shown as a plain arrow (ArrowOnly) instead of the
                 // unreliable text-field glyph: unmistakable right indication.
-                sHud.setDirection(eOutAngle.Right, eOutType.ArrowOnly, eOutAngle.AsDirection);
+                sent = sHud.setDirection(eOutAngle.Right, eOutType.ArrowOnly, eOutAngle.AsDirection);
                 break;
 
             case EasyLeft:
             case KeepLeft:
-                sHud.setDirection(eOutAngle.EasyLeft);
+                sent = sHud.setDirection(eOutAngle.EasyLeft);
                 break;
 
             case EasyRight:
             case KeepRight:
-                sHud.setDirection(eOutAngle.EasyRight);
+                sent = sHud.setDirection(eOutAngle.EasyRight);
                 break;
 
             case GoTo:
             case Straight:
-                sHud.setDirection(eOutAngle.Straight);
+                sent = sHud.setDirection(eOutAngle.Straight);
                 break;
 
             case LeaveRoundabout:
                 //1 checked
             case LeaveRoundaboutLeft:
                 //9 checked
-                sHud.setDirection(eOutAngle.Left, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.Left, eOutType.LeftRoundabout));
+                sent = sHud.setDirection(eOutAngle.Left, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.Left, eOutType.LeftRoundabout));
                 break;
 
             case LeaveRoundaboutAsUTurn:
-                sHud.setDirection(eOutAngle.Down, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.Down, eOutType.LeftRoundabout));
+                sent = sHud.setDirection(eOutAngle.Down, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.Down, eOutType.LeftRoundabout));
                 break;
 
             case LeaveRoundaboutAsUTurnCC:
-                sHud.setDirection(eOutAngle.Down, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.Down, eOutType.RightRoundabout));
+                sent = sHud.setDirection(eOutAngle.Down, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.Down, eOutType.RightRoundabout));
                 break;
 
             case LeaveRoundaboutEasyLeft:
                 //4 checked
-                sHud.setDirection(eOutAngle.EasyLeft, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.EasyLeft, eOutType.LeftRoundabout));
+                sent = sHud.setDirection(eOutAngle.EasyLeft, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.EasyLeft, eOutType.LeftRoundabout));
                 break;
 
             case LeaveRoundaboutEasyLeftCC:
                 //5 checked
-                sHud.setDirection(eOutAngle.EasyLeft, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.EasyLeft, eOutType.RightRoundabout));
+                sent = sHud.setDirection(eOutAngle.EasyLeft, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.EasyLeft, eOutType.RightRoundabout));
                 break;
 
             case LeaveRoundaboutEasyRight:
                 //6 checked
-                sHud.setDirection(eOutAngle.EasyRight, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.EasyRight, eOutType.LeftRoundabout));
+                sent = sHud.setDirection(eOutAngle.EasyRight, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.EasyRight, eOutType.LeftRoundabout));
                 break;
 
             case LeaveRoundaboutEasyRightCC:
                 //7 checked
-                sHud.setDirection(eOutAngle.EasyRight, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.EasyRight, eOutType.RightRoundabout));
+                sent = sHud.setDirection(eOutAngle.EasyRight, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.EasyRight, eOutType.RightRoundabout));
                 break;
 
             case LeaveRoundaboutCC:
                 //8 checked
-                sHud.setDirection(eOutAngle.Right, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.Right, eOutType.RightRoundabout));
+                sent = sHud.setDirection(eOutAngle.Right, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.Right, eOutType.RightRoundabout));
                 break;
 
             case LeaveRoundaboutLeftCC:
                 //10 checked
-                sHud.setDirection(eOutAngle.Left, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.Left, eOutType.RightRoundabout));
+                sent = sHud.setDirection(eOutAngle.Left, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.Left, eOutType.RightRoundabout));
                 break;
 
             case LeaveRoundaboutRight:
                 //11 checked
-                sHud.setDirection(eOutAngle.Right, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.Right, eOutType.LeftRoundabout));
+                sent = sHud.setDirection(eOutAngle.Right, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.Right, eOutType.LeftRoundabout));
                 break;
 
             case LeaveRoundaboutRightCC:
                 //12 checked
-                sHud.setDirection(eOutAngle.Right, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.Right, eOutType.RightRoundabout));
+                sent = sHud.setDirection(eOutAngle.Right, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.Right, eOutType.RightRoundabout));
                 break;
 
             case LeaveRoundaboutSharpLeft:
                 //13 checked
-                sHud.setDirection(eOutAngle.SharpLeft, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.SharpLeft, eOutType.LeftRoundabout));
+                sent = sHud.setDirection(eOutAngle.SharpLeft, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.SharpLeft, eOutType.LeftRoundabout));
                 break;
 
             case LeaveRoundaboutSharpLeftCC:
                 //14 checked
-                sHud.setDirection(eOutAngle.SharpLeft, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.SharpLeft, eOutType.RightRoundabout));
+                sent = sHud.setDirection(eOutAngle.SharpLeft, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.SharpLeft, eOutType.RightRoundabout));
                 break;
 
             case LeaveRoundaboutSharpRight:
                 //15 checked
-                sHud.setDirection(eOutAngle.SharpRight, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.SharpRight, eOutType.LeftRoundabout));
+                sent = sHud.setDirection(eOutAngle.SharpRight, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.SharpRight, eOutType.LeftRoundabout));
                 break;
 
             case LeaveRoundaboutSharpRightCC:
                 //16
-                sHud.setDirection(eOutAngle.SharpRight, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.SharpRight, eOutType.RightRoundabout));
+                sent = sHud.setDirection(eOutAngle.SharpRight, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.SharpRight, eOutType.RightRoundabout));
                 break;
 
             case LeaveRoundaboutStraight:
-                sHud.setDirection(eOutAngle.Straight, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.Straight, eOutType.LeftRoundabout));
+                sent = sHud.setDirection(eOutAngle.Straight, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.Straight, eOutType.LeftRoundabout));
                 break;
 
             case LeaveRoundaboutStraightCC:
-                sHud.setDirection(eOutAngle.Straight, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.Straight, eOutType.RightRoundabout));
+                sent = sHud.setDirection(eOutAngle.Straight, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.Straight, eOutType.RightRoundabout));
                 break;
 
             case Left:
-                sHud.setDirection(eOutAngle.Left);
+                sent = sHud.setDirection(eOutAngle.Left);
                 break;
 
             case LeftDown:
-                sHud.setDirection(eOutAngle.LeftDown);
+                sent = sHud.setDirection(eOutAngle.LeftDown);
                 break;
 
             case LeftToLeave:
-                sHud.setDirection(eOutAngle.EasyLeft, eOutType.LongerLane, eOutAngle.AsDirection);
+                sent = sHud.setDirection(eOutAngle.EasyLeft, eOutType.LongerLane, eOutAngle.AsDirection);
                 break;
 
             case Right:
-                sHud.setDirection(eOutAngle.Right);
+                sent = sHud.setDirection(eOutAngle.Right);
                 break;
 
             case RightDown:
-                sHud.setDirection(eOutAngle.RightDown);
+                sent = sHud.setDirection(eOutAngle.RightDown);
                 break;
 
             case RightToLeave:
-                sHud.setDirection(eOutAngle.EasyRight, eOutType.LongerLane, eOutAngle.AsDirection);
+                sent = sHud.setDirection(eOutAngle.EasyRight, eOutType.LongerLane, eOutAngle.AsDirection);
                 break;
 
             case SharpLeft:
-                sHud.setDirection(eOutAngle.SharpLeft);
+                sent = sHud.setDirection(eOutAngle.SharpLeft);
                 break;
 
             case SharpRight:
-                sHud.setDirection(eOutAngle.SharpRight);
+                sent = sHud.setDirection(eOutAngle.SharpRight);
                 break;
 
             case Convergence:
             case None:
             default:
-                sHud.setDirection(eOutAngle.AsDirection);
+                sent = sHud.setDirection(eOutAngle.AsDirection);
                 break;
         }
+        return sent;
     }
 
     private ArrowV2 mPreArrowV2 = ArrowV2.None;
 
-    void updateArrow(ArrowV2 arrow) {
+    boolean updateArrow(ArrowV2 arrow, boolean directionOnly) {
         if (null == sHud) {
-            return;
+            return false;
         }
         if (mPreArrowV2 != arrow) {
             mPreArrowV2 = arrow;
@@ -1854,151 +1939,154 @@ public class NotificationMonitor extends NotificationListenerService {
         clearStaleCustomLane(arrow.name());
         ManeuverCustomizer.Override customOv = ManeuverCustomizer.getOverride(this, arrow.name());
         if (customOv != null) {
-            if (customOv.laneMask >= 0) {
+            boolean sent = ManeuverCustomizer.applyOverride(
+                    this, arrow.name(), sHud, directionOnly);
+            if (sent && !directionOnly && customOv.laneMask >= 0) {
                 mCustomLaneManeuver = arrow.name();
             }
-            ManeuverCustomizer.applyOverride(this, arrow.name(), sHud);
-            return;
+            return sent;
         }
+        boolean sent = false;
         switch (arrow) {
             case ArrivalsLeft:
                 // Side of road shown as a plain arrow (ArrowOnly) instead of the
                 // unreliable text-field glyph: unmistakable left indication.
-                sHud.setDirection(eOutAngle.Left, eOutType.ArrowOnly, eOutAngle.AsDirection);
+                sent = sHud.setDirection(eOutAngle.Left, eOutType.ArrowOnly, eOutAngle.AsDirection);
                 break;
 
             case ArrivalsRight:
                 // Side of road shown as a plain arrow (ArrowOnly) instead of the
                 // unreliable text-field glyph: unmistakable right indication.
-                sHud.setDirection(eOutAngle.Right, eOutType.ArrowOnly, eOutAngle.AsDirection);
+                sent = sHud.setDirection(eOutAngle.Right, eOutType.ArrowOnly, eOutAngle.AsDirection);
                 break;
 
             case EasyLeft:
             case KeepLeft:
-                sHud.setDirection(eOutAngle.EasyLeft);
+                sent = sHud.setDirection(eOutAngle.EasyLeft);
                 break;
 
             case EasyRight:
             case KeepRight:
-                sHud.setDirection(eOutAngle.EasyRight);
+                sent = sHud.setDirection(eOutAngle.EasyRight);
                 break;
 
             case GoTo:
             case Straight:
-                sHud.setDirection(eOutAngle.Straight);
+                sent = sHud.setDirection(eOutAngle.Straight);
                 break;
 
             case LeaveRoundabout:
             case LeaveRoundaboutLeft:
                 //9 checked
                 //1 checked
-                sHud.setDirection(eOutAngle.Left, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.Left, eOutType.LeftRoundabout));
+                sent = sHud.setDirection(eOutAngle.Left, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.Left, eOutType.LeftRoundabout));
                 break;
 
             case LeaveRoundaboutAsUTurn:
-                sHud.setDirection(eOutAngle.Down, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.Down, eOutType.LeftRoundabout));
+                sent = sHud.setDirection(eOutAngle.Down, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.Down, eOutType.LeftRoundabout));
                 break;
 
             case LeaveRoundaboutAsUTurnCC:
-                sHud.setDirection(eOutAngle.Down, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.Down, eOutType.RightRoundabout));
+                sent = sHud.setDirection(eOutAngle.Down, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.Down, eOutType.RightRoundabout));
                 break;
 
             case LeaveRoundaboutEasyLeft:
                 //4 checked
-                sHud.setDirection(eOutAngle.EasyLeft, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.EasyLeft, eOutType.LeftRoundabout));
+                sent = sHud.setDirection(eOutAngle.EasyLeft, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.EasyLeft, eOutType.LeftRoundabout));
                 break;
 
             case LeaveRoundaboutEasyLeftCC:
                 //5 checked
-                sHud.setDirection(eOutAngle.EasyLeft, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.EasyLeft, eOutType.RightRoundabout));
+                sent = sHud.setDirection(eOutAngle.EasyLeft, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.EasyLeft, eOutType.RightRoundabout));
                 break;
 
             case LeaveRoundaboutEasyRight:
                 //6 checked
-                sHud.setDirection(eOutAngle.EasyRight, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.EasyRight, eOutType.LeftRoundabout));
+                sent = sHud.setDirection(eOutAngle.EasyRight, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.EasyRight, eOutType.LeftRoundabout));
                 break;
 
             case LeaveRoundaboutEasyRightCC:
                 //7 checked
-                sHud.setDirection(eOutAngle.EasyRight, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.EasyRight, eOutType.RightRoundabout));
+                sent = sHud.setDirection(eOutAngle.EasyRight, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.EasyRight, eOutType.RightRoundabout));
                 break;
 
             case LeaveRoundaboutCC:
                 //8 checked
-                sHud.setDirection(eOutAngle.Right, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.Right, eOutType.RightRoundabout));
+                sent = sHud.setDirection(eOutAngle.Right, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.Right, eOutType.RightRoundabout));
                 break;
 
             case LeaveRoundaboutLeftCC:
                 //10 checked
-                sHud.setDirection(eOutAngle.Left, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.Left, eOutType.RightRoundabout));
+                sent = sHud.setDirection(eOutAngle.Left, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.Left, eOutType.RightRoundabout));
                 break;
 
             case LeaveRoundaboutRight:
                 //11 checked
-                sHud.setDirection(eOutAngle.Right, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.Right, eOutType.LeftRoundabout));
+                sent = sHud.setDirection(eOutAngle.Right, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.Right, eOutType.LeftRoundabout));
                 break;
 
             case LeaveRoundaboutRightCC:
                 //12 checked
-                sHud.setDirection(eOutAngle.Right, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.Right, eOutType.RightRoundabout));
+                sent = sHud.setDirection(eOutAngle.Right, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.Right, eOutType.RightRoundabout));
                 break;
 
             case LeaveRoundaboutSharpLeft:
                 //13 checked
-                sHud.setDirection(eOutAngle.SharpLeft, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.SharpLeft, eOutType.LeftRoundabout));
+                sent = sHud.setDirection(eOutAngle.SharpLeft, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.SharpLeft, eOutType.LeftRoundabout));
                 break;
 
             case LeaveRoundaboutSharpLeftCC:
                 //14 checked
-                sHud.setDirection(eOutAngle.SharpLeft, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.SharpLeft, eOutType.RightRoundabout));
+                sent = sHud.setDirection(eOutAngle.SharpLeft, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.SharpLeft, eOutType.RightRoundabout));
                 break;
 
             case LeaveRoundaboutSharpRight:
                 //15 checked
-                sHud.setDirection(eOutAngle.SharpRight, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.SharpRight, eOutType.LeftRoundabout));
+                sent = sHud.setDirection(eOutAngle.SharpRight, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.SharpRight, eOutType.LeftRoundabout));
                 break;
 
             case LeaveRoundaboutSharpRightCC:
                 //16
-                sHud.setDirection(eOutAngle.SharpRight, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.SharpRight, eOutType.RightRoundabout));
+                sent = sHud.setDirection(eOutAngle.SharpRight, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.SharpRight, eOutType.RightRoundabout));
                 break;
 
             case LeaveRoundaboutStraight:
-                sHud.setDirection(eOutAngle.Straight, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.Straight, eOutType.LeftRoundabout));
+                sent = sHud.setDirection(eOutAngle.Straight, eOutType.LeftRoundabout, roundaboutExitSpoke(eOutAngle.Straight, eOutType.LeftRoundabout));
                 break;
 
             case LeaveRoundaboutStraightCC:
-                sHud.setDirection(eOutAngle.Straight, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.Straight, eOutType.RightRoundabout));
+                sent = sHud.setDirection(eOutAngle.Straight, eOutType.RightRoundabout, roundaboutExitSpoke(eOutAngle.Straight, eOutType.RightRoundabout));
                 break;
 
             case Left:
-                sHud.setDirection(eOutAngle.Left);
+                sent = sHud.setDirection(eOutAngle.Left);
                 break;
 
             case LeftDown:
-                sHud.setDirection(eOutAngle.LeftDown);
+                sent = sHud.setDirection(eOutAngle.LeftDown);
                 break;
 
             case Right:
-                sHud.setDirection(eOutAngle.Right);
+                sent = sHud.setDirection(eOutAngle.Right);
                 break;
             case RightDown:
-                sHud.setDirection(eOutAngle.RightDown);
+                sent = sHud.setDirection(eOutAngle.RightDown);
                 break;
 
             case SharpLeft:
-                sHud.setDirection(eOutAngle.SharpLeft);
+                sent = sHud.setDirection(eOutAngle.SharpLeft);
                 break;
             case SharpRight:
-                sHud.setDirection(eOutAngle.SharpRight);
+                sent = sHud.setDirection(eOutAngle.SharpRight);
                 break;
 
             case Convergence:
             case None:
             default:
-                sHud.setDirection(eOutAngle.AsDirection);
+                sent = sHud.setDirection(eOutAngle.AsDirection);
                 break;
         }
+        return sent;
     }
 
     private boolean mBusyTraffic = false;
@@ -2011,21 +2099,23 @@ public class NotificationMonitor extends NotificationListenerService {
     private final Runnable mRetryArrowUpdate = () -> {
         mArrowRetryScheduled = false;
         sHud = HudSessionManager.getInstance(this).getHud();
-        sendArrowFrame();
-        boolean sent = sHud != null && sHud.getSendResult();
-        logi("Arrow retry " + currentArrowName() + " sent: " + (sent ? '1' : '0'));
-        if (!sent) scheduleArrowRetry();
+        ArrowFrameResult result = sendArrowFrame(false);
+        logi("Arrow retry " + currentArrowName() + " result: " + result);
+        // DEFERRED means the blink OFF frame is on the HUD. The real arrow
+        // is still owed, so keep the retry. A blank packet must never
+        // cancel it.
+        if (result != ArrowFrameResult.SENT) scheduleArrowRetry();
     };
 
     /**
      * Alternates the HUD arrow between the current maneuver and the parsed next-turn
      * preview. Any real navigation update snaps the display back to the current maneuver
-     * via sendCurrentArrow(); the alternator then resumes from there.
+     * via sendCurrentArrow(false); the alternator then resumes from there.
      */
     private final Runnable mNextPreviewAlternator = new Runnable() {
         @Override
         public void run() {
-            if (mTurnBlinkActive) {
+            if (isTurnBlinkActive()) {
                 mShowingNextPreview = false;
                 return;
             }
@@ -2043,20 +2133,20 @@ public class NotificationMonitor extends NotificationListenerService {
             mShowingNextPreview = !mShowingNextPreview;
             if (mShowingNextPreview) {
                 if (mArrowTypeV2) {
-                    updateArrow(nextV2);
+                    updateArrow(nextV2, false);
                 } else {
-                    updateArrow(nextV1);
+                    updateArrow(nextV1, false);
                 }
                 logi("Next-turn preview showing: " + (mArrowTypeV2 ? nextV2 : nextV1));
             } else {
-                sendCurrentArrow();
+                sendCurrentArrow(false);
             }
             mMonitorHandler.postDelayed(this, NEXT_PREVIEW_INTERVAL_MS);
         }
     };
 
     private void startNextTurnPreview() {
-        if (mTurnBlinkActive) {
+        if (isTurnBlinkActive()) {
             return;
         }
         stopNextTurnPreview();
@@ -2084,31 +2174,72 @@ public class NotificationMonitor extends NotificationListenerService {
         mMonitorHandler.removeCallbacks(mNextPreviewAlternator);
         if (mShowingNextPreview) {
             mShowingNextPreview = false;
-            sendCurrentArrow();
+            sendCurrentArrow(false);
         }
     }
 
-    private volatile boolean mTurnBlinkActive = false;
-    private volatile boolean mTurnBlinkOnPhase = true;
+    // Blink state has one lock. The timer runs on its own thread, so blink
+    // Bluetooth writes never block the main thread. Each schedule takes a
+    // new generation. A timer that was already running when another thread
+    // reset or stopped the blink sees a stale generation and exits, so two
+    // timer chains cannot exist. The lock is held during one Bluetooth
+    // write. No other lock is taken first, and the HUD layer never calls
+    // back into this class, so the lock order cannot deadlock.
+    private final Object mBlinkLock = new Object();
+    private HandlerThread mBlinkThread;
+    private Handler mBlinkHandler;
+    private boolean mTurnBlinkActive = false;
+    private boolean mTurnBlinkBlank = false;
+    private int mBlinkGeneration = 0;
 
-    private final Runnable mTurnBlinkTimer = new Runnable() {
-        @Override
-        public void run() {
-            if (!mTurnBlinkActive) {
+    private enum ArrowFrameResult { SENT, FAILED, DEFERRED }
+
+    private void scheduleBlinkTickLocked(long delayMs) {
+        Handler handler = mBlinkHandler;
+        if (handler == null) {
+            return;
+        }
+        final int generation = ++mBlinkGeneration;
+        handler.removeCallbacksAndMessages(null);
+        handler.postDelayed(() -> runBlinkTick(generation), delayMs);
+    }
+
+    private void runBlinkTick(int generation) {
+        synchronized (mBlinkLock) {
+            if (!mTurnBlinkActive || generation != mBlinkGeneration) {
                 return;
             }
             if (!shouldBlinkTurn()) {
-                stopTurnBlink(true, true);
+                stopTurnBlinkLocked(true, true);
                 return;
             }
-            mTurnBlinkOnPhase = !mTurnBlinkOnPhase;
-            sendArrowFrame();
-            mMonitorHandler.postDelayed(this,
-                    mTurnBlinkOnPhase ? TurnBlink.ON_MS : TurnBlink.OFF_MS);
+            if (!mTurnBlinkBlank) {
+                // Phase changes only after a successful frame. A rejected
+                // OFF frame keeps the arrow visible and retries soon.
+                if (sHud != null && sHud.blankDirectionForBlink()) {
+                    mTurnBlinkBlank = true;
+                    scheduleBlinkTickLocked(TurnBlink.OFF_MS);
+                } else {
+                    scheduleBlinkTickLocked(TurnBlink.RETRY_OFF_MS);
+                }
+            } else {
+                // Direction only. Custom text and lanes stay on the HUD and
+                // are not resent. A failed ON frame retries sooner.
+                if (sendCurrentArrow(true)) {
+                    mTurnBlinkBlank = false;
+                    scheduleBlinkTickLocked(TurnBlink.ON_MS);
+                } else {
+                    scheduleBlinkTickLocked(TurnBlink.RETRY_ON_MS);
+                }
+            }
         }
-    };
+    }
 
     private boolean shouldBlinkTurn() {
+        if (!mIsNavigating
+                || !TurnBlink.isFresh(mLastNavigationUpdateMs, System.currentTimeMillis())) {
+            return false;
+        }
         boolean hasManeuver = mArrowTypeV2
                 ? mFoundArrowV2 != null && mFoundArrowV2 != ArrowV2.None
                         && mFoundArrowV2 != ArrowV2.Convergence
@@ -2118,38 +2249,58 @@ public class NotificationMonitor extends NotificationListenerService {
     }
 
     private void updateTurnBlinkState(boolean maneuverChanged) {
-        if (shouldBlinkTurn()) {
-            if (!mTurnBlinkActive) {
-                mTurnBlinkActive = true;
-                mTurnBlinkOnPhase = true;
-                suspendNextTurnPreview();
-                mMonitorHandler.removeCallbacks(mTurnBlinkTimer);
-                mMonitorHandler.postDelayed(mTurnBlinkTimer, TurnBlink.ON_MS);
-                logi("Turn blink start: " + currentArrowName()
-                        + " " + mDistanceNum + "/" + mDistanceUnit);
-            } else if (maneuverChanged) {
-                mTurnBlinkOnPhase = true;
-                mMonitorHandler.removeCallbacks(mTurnBlinkTimer);
-                mMonitorHandler.postDelayed(mTurnBlinkTimer, TurnBlink.ON_MS);
+        synchronized (mBlinkLock) {
+            if (shouldBlinkTurn()) {
+                if (!mTurnBlinkActive) {
+                    mTurnBlinkActive = true;
+                    mTurnBlinkBlank = false;
+                    suspendNextTurnPreview();
+                    scheduleBlinkTickLocked(TurnBlink.ON_MS);
+                    logi("Turn blink start: " + currentArrowName()
+                            + " " + mDistanceNum + "/" + mDistanceUnit);
+                } else if (maneuverChanged) {
+                    // The caller sends the new arrow next, at navigation
+                    // priority. Give it a full ON phase.
+                    scheduleBlinkTickLocked(TurnBlink.ON_MS);
+                }
+            } else if (mTurnBlinkActive) {
+                // No restore here. The caller sends the current arrow first,
+                // before distance and time.
+                stopTurnBlinkLocked(false, true);
             }
-        } else if (mTurnBlinkActive) {
-            stopTurnBlink(false, true);
         }
     }
 
     private void stopTurnBlink(boolean restoreArrow, boolean resumePreview) {
+        synchronized (mBlinkLock) {
+            stopTurnBlinkLocked(restoreArrow, resumePreview);
+        }
+    }
+
+    private void stopTurnBlinkLocked(boolean restoreArrow, boolean resumePreview) {
         if (!mTurnBlinkActive) {
             return;
         }
+        boolean wasBlank = mTurnBlinkBlank;
         mTurnBlinkActive = false;
-        mTurnBlinkOnPhase = true;
-        mMonitorHandler.removeCallbacks(mTurnBlinkTimer);
+        mTurnBlinkBlank = false;
+        mBlinkGeneration++;
+        Handler handler = mBlinkHandler;
+        if (handler != null) {
+            handler.removeCallbacksAndMessages(null);
+        }
         logi("Turn blink stop");
-        if (restoreArrow) {
-            sendCurrentArrow();
+        if (restoreArrow && wasBlank) {
+            recordArrowSendResult(sendCurrentArrow(false));
         }
         if (resumePreview) {
             resumeNextTurnPreview();
+        }
+    }
+
+    private boolean isTurnBlinkActive() {
+        synchronized (mBlinkLock) {
+            return mTurnBlinkActive;
         }
     }
 
@@ -2249,8 +2400,7 @@ public class NotificationMonitor extends NotificationListenerService {
         }
         int hh = null != mRemainingHours ? Integer.parseInt(mRemainingHours) : 0;
         int mm = Integer.parseInt(mRemainingMinutes);
-        sHud.setRemainTime(hh, mm, mBusyTraffic);
-        return sHud.getSendResult();
+        return sHud.setRemainTime(hh, mm, mBusyTraffic);
     }
 
     private boolean pushArrivalTime() {
@@ -2263,27 +2413,37 @@ public class NotificationMonitor extends NotificationListenerService {
             return false;
         }
         // Arrival clock: setTime renders a clock time (packet 0x05 clock variant).
-        sHud.setTime(mArrivalHours, mArrivalMinutes, false, mBusyTraffic, true, false);
-        mLastArrivalMinutes = mArrivalMinutes;
-        mLastArrivalHours = mArrivalHours;
-        return sHud.getSendResult();
-    }
-
-    private void sendCurrentArrow() {
-        if (mArrowTypeV2) {
-            updateArrow(mFoundArrowV2);
-        } else {
-            updateArrow(mFoundArrow);
+        boolean sent = sHud.setTime(
+                mArrivalHours, mArrivalMinutes, false, mBusyTraffic, true, false);
+        if (sent) {
+            mLastArrivalMinutes = mArrivalMinutes;
+            mLastArrivalHours = mArrivalHours;
         }
+        return sent;
     }
 
-    private void sendArrowFrame() {
-        if (mTurnBlinkActive && !mTurnBlinkOnPhase) {
-            if (sHud != null) {
-                sHud.setDirection(eOutAngle.AsDirection, eOutType.ArrowOnly, eOutAngle.AsDirection);
+    private boolean sendCurrentArrow(boolean directionOnly) {
+        if (mArrowTypeV2) {
+            return updateArrow(mFoundArrowV2, directionOnly);
+        }
+        return updateArrow(mFoundArrow, directionOnly);
+    }
+
+    /**
+     * Send the current arrow unless the blink OFF frame owns the display.
+     * A forced frame (maneuver change) always sends the real arrow. A normal
+     * update during OFF sends no second blank packet.
+     */
+    private ArrowFrameResult sendArrowFrame(boolean force) {
+        synchronized (mBlinkLock) {
+            if (mTurnBlinkActive && mTurnBlinkBlank && !force) {
+                return ArrowFrameResult.DEFERRED;
             }
-        } else {
-            sendCurrentArrow();
+            boolean sent = sendCurrentArrow(false);
+            if (sent) {
+                mTurnBlinkBlank = false;
+            }
+            return sent ? ArrowFrameResult.SENT : ArrowFrameResult.FAILED;
         }
     }
 
@@ -2327,14 +2487,11 @@ public class NotificationMonitor extends NotificationListenerService {
         if (distanceNum != null && distanceUnit != null) {
             float distance = Float.parseFloat(distanceNum);
             if ((int) distance != -1) {
-                sHud.setDistance(distance, get_eUnits(distanceUnit));
-            } else {
-                sHud.clearDistance();
+                return sHud.setDistance(distance, get_eUnits(distanceUnit));
             }
-        } else {
-            sHud.clearDistance();
+            return sHud.clearDistance();
         }
-        return sHud.getSendResult();
+        return sHud.clearDistance();
     }
 
     private void scheduleDistanceRetry() {
@@ -2355,14 +2512,15 @@ public class NotificationMonitor extends NotificationListenerService {
     private void updateHudInformation() {
         Log.i(TAG, "hud: " + sHud);
 
-        // A maneuver change is more important than a distance tick. Send it before all other
-        // fields so the final free Garmin packet slot cannot be consumed by the distance first.
+        // Arrow first, distance second, then time. The arrow is resent on
+        // each update because the HUD erases it after a timeout. During a
+        // blink OFF frame an unchanged arrow is deferred, not resent blank.
+        // A maneuver change forces the real arrow at once.
         boolean arrowChanged = currentArrowChanged();
         updateTurnBlinkState(arrowChanged);
-        boolean arrowSendResult = false;
-        if (arrowChanged) {
-            sendArrowFrame();
-            arrowSendResult = sHud != null && sHud.getSendResult();
+        ArrowFrameResult arrowResult = sendArrowFrame(arrowChanged);
+        boolean arrowSendResult = arrowResult == ArrowFrameResult.SENT;
+        if (arrowResult != ArrowFrameResult.DEFERRED) {
             recordArrowSendResult(arrowSendResult);
         }
 
@@ -2376,25 +2534,15 @@ public class NotificationMonitor extends NotificationListenerService {
         //===================================================================================
         // remaining distance
         //===================================================================================
-        if (null != mRemainingDistance && null != mRemainingDistanceUnits) {
+        boolean remainingDistanceSendResult = false;
+        if (null != sHud && null != mRemainingDistance && null != mRemainingDistanceUnits) {
             float float_distance = Float.parseFloat(mRemainingDistance);
-            int int_distance = (int) float_distance;
-            eUnits units = get_eUnits(mRemainingDistanceUnits);
-
-            if (null != sHud) {
-                if (-1 != int_distance) {
-                    sHud.setRemainingDistance(float_distance, units);
-                } else {
-                    sHud.clearRemainingDistance();
-                }
-            }
-        } else {
-            if (null != sHud) {
-                sHud.clearRemainingDistance();
-            }
+            remainingDistanceSendResult = -1 != (int) float_distance
+                    ? sHud.setRemainingDistance(float_distance, get_eUnits(mRemainingDistanceUnits))
+                    : sHud.clearRemainingDistance();
+        } else if (null != sHud) {
+            remainingDistanceSendResult = sHud.clearRemainingDistance();
         }
-
-        final boolean remainingDistanceSendResult = null != sHud && sHud.getSendResult();
         //===================================================================================
 
         //===================================================================================
@@ -2422,21 +2570,10 @@ public class NotificationMonitor extends NotificationListenerService {
         }
         //===================================================================================
 
-        //===================================================================================
-        // arrow
-        // if same as last arrow, should be process, because GARMIN Hud will erase the arrow without data receive during sometime..
-        //===================================================================================
-        if (!arrowChanged) {
-            sendArrowFrame();
-            arrowSendResult = sHud != null && sHud.getSendResult();
-            recordArrowSendResult(arrowSendResult);
-        }
-        //===================================================================================
-
         String sendResultInfo = "SendResult dist: " + (distanceSendResult ? '1' : '0')
                 + " remaining dist: " + (remainingDistanceSendResult ? '1' : '0')
                 + " time: " + (timeSendResult ? '1' : '0')
-                + " arrow: " + (arrowSendResult ? '1' : '0');
+                + " arrow: " + arrowResult;
         logi(sendResultInfo);
     }
 
@@ -2611,44 +2748,43 @@ public class NotificationMonitor extends NotificationListenerService {
 
     @Override
     public void onNotificationPosted(StatusBarNotification sbn) {
-        NavigationDiagnostics.recordNotification(this, "notification_posted", sbn);
+        long receivedAtMs = System.currentTimeMillis();
+        // Diagnostics filters to navigation packages and uses a bounded queue.
+        NavigationDiagnostics.recordNotification(this, "notification_posted", sbn, receivedAtMs);
+        // Filter before main-handler work. Chat, email, and other apps must
+        // not refresh the active-notification cache or delay navigation.
+        if (!isSupportedNavigation(sbn)) {
+            return;
+        }
+        HealthState.navigationReceipt(sbn.getPackageName(), SystemClock.elapsedRealtime());
         mMonitorHandler.post(() -> {
             updateCurrentNotifications();
-            logi("onNotificationPosted...");
-            logi("have " + sCurrentNotificationsCounts + " active notifications");
             sPostedNotification = sbn;
-            if (isSupportedNavigation(sbn)) {
-                sActiveNavigationPackage = sbn.getPackageName();
-                mMonitorHandler.removeCallbacks(mStopNavigationSession);
-                boolean sessionStartRequested = startNavigationSessionIfEnabled();
-                if (sessionStartRequested) {
-                    mMonitorHandler.postDelayed(() -> {
-                        sHud = HudSessionManager.getInstance(this).getHud();
-                        processNotification(sbn);
-                    }, 500L);
-                } else {
-                    processNotification(sbn);
-                }
+            sActiveNavigationPackage = sbn.getPackageName();
+            mMonitorHandler.removeCallbacks(mStopNavigationSession);
+            boolean sessionStartRequested = startNavigationSessionIfEnabled();
+            if (sessionStartRequested) {
+                mMonitorHandler.postDelayed(() -> {
+                    sHud = HudSessionManager.getInstance(this).getHud();
+                    processNotification(sbn, receivedAtMs);
+                }, 500L);
+            } else {
+                processNotification(sbn, receivedAtMs);
             }
-            // Unsupported packages are not queued at all: the single-thread
-            // parse executor has a small DiscardOldest queue, and chat/email
-            // bursts used to evict pending navigation parses from it.
         });
     }
 
     @Override
     public void onNotificationRemoved(StatusBarNotification sbn) {
-        NavigationDiagnostics.recordNotification(this, "notification_removed", sbn);
+        long receivedAtMs = System.currentTimeMillis();
+        NavigationDiagnostics.recordNotification(this, "notification_removed", sbn, receivedAtMs);
+        if (!isSupportedNavigation(sbn)) {
+            return;
+        }
         mMonitorHandler.post(() -> {
-            logi("removed...");
-            logi("have " + sCurrentNotificationsCounts + " active notifications");
             sRemovedNotification = sbn;
-
-            if (isSupportedNavigation(sbn)) {
-                mMonitorHandler.removeCallbacks(mStopNavigationSession);
-                mMonitorHandler.postDelayed(mStopNavigationSession, 3000L);
-                return;
-            }
+            mMonitorHandler.removeCallbacks(mStopNavigationSession);
+            mMonitorHandler.postDelayed(mStopNavigationSession, 3000L);
         });
     }
 
