@@ -48,6 +48,12 @@
         </activity>
 
         <activity
+            android:name=".HealthActivity"
+            android:exported="false"
+            android:label="@string/title_health"
+            android:theme="@style/AppTheme" />
+
+        <activity
             android:name=".CustomizeMappingActivity"
             android:exported="false"
             android:label="@string/title_customize_mapping"
