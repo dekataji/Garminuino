@@ -25,6 +25,7 @@ import android.bluetooth.BluetoothDevice;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Handler;
+import android.os.Looper;
 import android.os.Message;
 import android.util.Log;
 import android.widget.Toast;
@@ -100,7 +101,11 @@ public class BluetoothSPP {
     }
     
     public boolean isBluetoothEnabled() {
-        return mBluetoothAdapter.isEnabled();
+        try {
+            return mBluetoothAdapter != null && mBluetoothAdapter.isEnabled();
+        } catch (RuntimeException e) {
+            return false;
+        }
     }
     
     public boolean isServiceAvailable() {
@@ -112,15 +117,27 @@ public class BluetoothSPP {
     }
     
     public boolean startDiscovery() {
-        return mBluetoothAdapter.startDiscovery();
+        try {
+            return mBluetoothAdapter != null && mBluetoothAdapter.startDiscovery();
+        } catch (SecurityException e) {
+            return false;
+        }
     }
-    
+
     public boolean isDiscovery() {
-        return mBluetoothAdapter.isDiscovering();
+        try {
+            return mBluetoothAdapter != null && mBluetoothAdapter.isDiscovering();
+        } catch (SecurityException e) {
+            return false;
+        }
     }
-    
+
     public boolean cancelDiscovery() {
-        return mBluetoothAdapter.cancelDiscovery();
+        try {
+            return mBluetoothAdapter != null && mBluetoothAdapter.cancelDiscovery();
+        } catch (SecurityException e) {
+            return false;
+        }
     }
     
     public void setupService() {
@@ -149,18 +166,12 @@ public class BluetoothSPP {
     }
     
     public void stopService() {
+        // Stop once, now. No delayed second stop: setDeviceTarget() starts
+        // a new session right after this call, and a timer would kill it.
         if (mChatService != null) {
             isServiceRunning = false;
             mChatService.stop();
         }
-        new Handler().postDelayed(new Runnable() {
-            public void run() {
-                if (mChatService != null) {
-                    isServiceRunning = false;
-                    mChatService.stop();
-                }
-            }
-        }, 500);
     }
     
     public void setDeviceTarget(boolean isAndroid) {
@@ -170,17 +181,16 @@ public class BluetoothSPP {
     }
     
     @SuppressLint("HandlerLeak")
-    private final Handler mHandler = new Handler() {
+    private final Handler mHandler = new Handler(Looper.getMainLooper()) {
         public void handleMessage(Message msg) {
             switch (msg.what) {
             case BluetoothState.MESSAGE_WRITE:
                 break;
             case BluetoothState.MESSAGE_READ:
                 byte[] readBuf = (byte[]) msg.obj;
-                String readMessage = new String(readBuf);
                 if(readBuf != null && readBuf.length > 0) {
                     if(mDataReceivedListener != null)
-                        mDataReceivedListener.onDataReceived(readBuf, readMessage);
+                        mDataReceivedListener.onDataReceived(readBuf, new String(readBuf));
                 }
                 break;
             case BluetoothState.MESSAGE_DEVICE_NAME:
@@ -232,13 +242,18 @@ public class BluetoothSPP {
     }
     
     public void connect(Intent data) {
-        String address = data.getExtras().getString(BluetoothState.EXTRA_DEVICE_ADDRESS);
-        BluetoothDevice device = mBluetoothAdapter.getRemoteDevice(address);
-        mChatService.connect(device);
+        if (data == null || data.getExtras() == null) return;
+        connect(data.getExtras().getString(BluetoothState.EXTRA_DEVICE_ADDRESS));
     }
-    
+
     public void connect(String address) {
-        BluetoothDevice device = mBluetoothAdapter.getRemoteDevice(address);
+        if (mChatService == null || mBluetoothAdapter == null || address == null) return;
+        BluetoothDevice device;
+        try {
+            device = mBluetoothAdapter.getRemoteDevice(address);
+        } catch (IllegalArgumentException | SecurityException e) {
+            return;
+        }
         mChatService.connect(device);
     }
     
@@ -275,13 +290,20 @@ public class BluetoothSPP {
     }
     
     public void enable() {
-        mBluetoothAdapter.enable();
+        if (mBluetoothAdapter == null) {
+            return;
+        }
+        try {
+            mBluetoothAdapter.enable();
+        } catch (RuntimeException e) {
+            Log.w("BluetoothSPP", "Bluetooth enable failed", e);
+        }
     }
     
     // Returns true only when the bytes were handed to a connected socket;
     // false when there is no service or the link is not STATE_CONNECTED.
     public boolean send(byte[] data, boolean CRLF) {
-        if(mChatService == null || mChatService.getState() != BluetoothState.STATE_CONNECTED) {
+        if(data == null || mChatService == null || mChatService.getState() != BluetoothState.STATE_CONNECTED) {
             return false;
         }
         if(CRLF) {
@@ -297,7 +319,7 @@ public class BluetoothSPP {
     }
     
     public boolean send(String data, boolean CRLF) {
-        if(mChatService == null || mChatService.getState() != BluetoothState.STATE_CONNECTED) {
+        if(data == null || mChatService == null || mChatService.getState() != BluetoothState.STATE_CONNECTED) {
             return false;
         }
         if(CRLF)
@@ -314,24 +336,44 @@ public class BluetoothSPP {
     }
     
     public String[] getPairedDeviceName() {
-        int c = 0;
-        Set<BluetoothDevice> devices = mBluetoothAdapter.getBondedDevices();  
+        Set<BluetoothDevice> devices = pairedDevices();
         String[] name_list = new String[devices.size()];
-        for(BluetoothDevice device : devices) {  
-            name_list[c] = device.getName();
+        int c = 0;
+        for (BluetoothDevice device : devices) {
+            try {
+                name_list[c] = device.getName();
+            } catch (RuntimeException e) {
+                name_list[c] = null;
+            }
             c++;
-        }  
+        }
         return name_list;
+    }
+
+    private Set<BluetoothDevice> pairedDevices() {
+        if (mBluetoothAdapter == null) {
+            return java.util.Collections.emptySet();
+        }
+        try {
+            Set<BluetoothDevice> devices = mBluetoothAdapter.getBondedDevices();
+            return devices == null ? java.util.Collections.emptySet() : devices;
+        } catch (RuntimeException e) {
+            return java.util.Collections.emptySet();
+        }
     }
     
     public String[] getPairedDeviceAddress() {
-        int c = 0;
-        Set<BluetoothDevice> devices = mBluetoothAdapter.getBondedDevices();  
+        Set<BluetoothDevice> devices = pairedDevices();
         String[] address_list = new String[devices.size()];
-        for(BluetoothDevice device : devices) {  
-            address_list[c] = device.getAddress();
+        int c = 0;
+        for (BluetoothDevice device : devices) {
+            try {
+                address_list[c] = device.getAddress();
+            } catch (RuntimeException e) {
+                address_list[c] = null;
+            }
             c++;
-        }  
+        }
         return address_list;
     }
     
@@ -346,8 +388,9 @@ public class BluetoothSPP {
             final ArrayList<String> arr_filter_name = new ArrayList<String>();
             String[] arr_name = getPairedDeviceName();
             String[] arr_address = getPairedDeviceAddress();
-            for(int i = 0 ; i < arr_name.length ; i++) {
-                if(arr_name[i].contains(keywordName)) {
+            for(int i = 0 ; i < arr_name.length && i < arr_address.length ; i++) {
+                if(arr_name[i] != null && arr_address[i] != null
+                        && keywordName != null && arr_name[i].contains(keywordName)) {
                     arr_filter_address.add(arr_address[i]);
                     arr_filter_name.add(arr_name[i]);
                 }
