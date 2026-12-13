@@ -27,45 +27,50 @@ public interface HUDInterface {
 
     boolean isUpdatable();
 
-    boolean getSendResult();
+    // Every send method returns its own result. True means the packet was
+    // written to the Bluetooth socket. There is no shared result field:
+    // callers run on many threads and must not read each other's result.
 
-    void setTime(int nH, int nM, boolean bFlag, boolean bTraffic, boolean bColon, boolean bH);
+    boolean setTime(int nH, int nM, boolean bFlag, boolean bTraffic, boolean bColon, boolean bH);
 
-    void setCurrentTime(int nH, int nM);
+    boolean setCurrentTime(int nH, int nM);
 
-    void setRemainTime(int nH, int nM, boolean bTraffic);
+    boolean setRemainTime(int nH, int nM, boolean bTraffic);
 
-    void clearTime();
+    boolean clearTime();
 
-    void setDistance(float nDist, eUnits unit);
+    boolean setDistance(float nDist, eUnits unit);
 
-    void clearDistance();
+    boolean clearDistance();
 
-    void setRemainingDistance(float nDist, eUnits unit);
+    boolean setRemainingDistance(float nDist, eUnits unit);
 
-    void clearRemainingDistance();
+    boolean clearRemainingDistance();
 
-    void setAlphabet(char a, char b, char c, char d);
+    boolean setAlphabet(char a, char b, char c, char d);
 
-    void setDirection(eOutAngle nDir);
+    boolean setDirection(eOutAngle nDir);
 
-    void setDirection(final eOutAngle nDir, final eOutType nType, final eOutAngle nRoundaboutOut);
+    boolean setDirection(final eOutAngle nDir, final eOutType nType, final eOutAngle nRoundaboutOut);
 
-    void setLanes(char nArrow, char nOutline);
+    /** Blank the arrow for one blink OFF frame, at blink priority. */
+    boolean blankDirectionForBlink();
 
-    void setSpeed(int nSpeed, boolean bIcon);
+    boolean setLanes(char nArrow, char nOutline);
 
-    void setSpeedWarning(int nSpeed, int nLimit, boolean bSpeeding, boolean bIcon, boolean bSlash);
+    boolean setSpeed(int nSpeed, boolean bIcon);
 
-    void clearSpeedAndWarning();
+    boolean setSpeedWarning(int nSpeed, int nLimit, boolean bSpeeding, boolean bIcon, boolean bSlash);
 
-    void setCameraIcon(boolean visible);
+    boolean clearSpeedAndWarning();
 
-    void setGpsLabel(boolean visible);
+    boolean setCameraIcon(boolean visible);
 
-    void setAutoBrightness();
+    boolean setGpsLabel(boolean visible);
 
-    void setBrightness(int brightness);
+    boolean setAutoBrightness();
+
+    boolean setBrightness(int brightness);
 
     void disconnect();
 }
