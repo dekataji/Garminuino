@@ -119,6 +119,21 @@
     <string name="hud_status_failed">Connection failed</string>
     <string name="hud_device_unknown">No device paired yet</string>
     <string name="layout_button_disconnect_hud">Disconnect</string>
+    <string name="layout_button_health">Health</string>
+    <string name="title_health">Health</string>
+    <string name="health_subtitle">Live state. Send one screenshot if navigation fails.</string>
+    <string name="health_ready">READY</string>
+    <string name="health_degraded">DEGRADED</string>
+    <string name="health_not_ready">NOT READY</string>
+    <string name="health_ok">OK</string>
+    <string name="health_warn">WARN</string>
+    <string name="health_fail">FAIL</string>
+    <string name="health_unknown">UNKNOWN</string>
+    <string name="health_open_settings">Open settings</string>
+    <string name="health_request_rebind">Request rebind</string>
+    <string name="health_open_app_settings">Open app settings</string>
+    <string name="health_open_controls">Open controls</string>
+    <string name="health_start_service">Start service</string>
 
     <string name="settings_section_navigation">Navigation</string>
     <string name="layout_element_lane_guidance">Lane guidance</string>
