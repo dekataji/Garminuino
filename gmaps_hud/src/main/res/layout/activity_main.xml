@@ -96,6 +96,15 @@
                                 android:text="@string/layout_button_disconnect_hud"
                                 android:textSize="@dimen/option_text_size" />
                         </LinearLayout>
+
+                        <Button
+                            android:id="@+id/buttonHealth"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="8dp"
+                            android:minHeight="48dp"
+                            android:text="@string/layout_button_health"
+                            android:textSize="@dimen/option_text_size" />
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
 
