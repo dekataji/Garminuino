@@ -9,7 +9,10 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.service.notification.NotificationListenerService;
 import android.text.TextUtils;
@@ -25,9 +28,22 @@ public class HudConnectionService extends Service {
     private static final String CHANNEL_ID = "hud_connection";
     private static final int NOTIFICATION_ID = 1001;
     private static final String NLS_ALERT_CHANNEL_ID = "nls_alert";
-    private static final int NLS_ALERT_NOTIFICATION_ID = 1002;
+    // 1001 HUD, 1002 GPS, 1003 screen recorder. The alert needs its own ID,
+    // or it overwrites the GPS foreground notification and the reconnect
+    // cleanup cancels the wrong one.
+    private static final int NLS_ALERT_NOTIFICATION_ID = 1004;
+    private static final long LISTENER_CHECK_INTERVAL_MS = 45_000L;
     private static volatile boolean sRunning;
     private static volatile boolean sNlsAlertShown;
+    private boolean mForegroundReady;
+    private final Handler mListenerHandler = new Handler(Looper.getMainLooper());
+    private final Runnable mListenerCheck = new Runnable() {
+        @Override
+        public void run() {
+            checkNotificationListener();
+            mListenerHandler.postDelayed(this, LISTENER_CHECK_INTERVAL_MS);
+        }
+    };
     private HudIdleClock mIdleClock;
     private HudCompass mCompass;
 
@@ -71,23 +87,14 @@ public class HudConnectionService extends Service {
             return;
         }
         sRunning = true;
+        mForegroundReady = true;
+        HealthState.hudServiceStarted(SystemClock.elapsedRealtime());
 
-        // The grant can be revoked while the app is in the background and
-        // navigation then fails silently: the listener receives nothing and
-        // MainActivity's dialog never runs because the activity is never
-        // opened. Surface it here, at service start, as a tappable alert.
-        maybeAlertNotificationAccessLost(this);
-
-        // The grant can also be ON while the listener is not actually bound:
-        // after the app is killed the system sometimes never rebinds it, and
-        // the only manual cure is toggling the access off and on again.
-        // Do the same thing automatically: requestRebind() forces a fresh
-        // bind, exactly what the toggle does.
-        if (isNotificationListenerEnabled(this)
-                && !NotificationMonitor.isListenerConnected()) {
-            NotificationListenerService.requestRebind(
-                    new ComponentName(this, NotificationMonitor.class));
-        }
+        // The grant can be revoked while the app is in the background, and
+        // the binding can go stale with the grant still ON. Check now, on
+        // each start command, and on a timer while this service runs.
+        checkNotificationListener();
+        mListenerHandler.postDelayed(mListenerCheck, LISTENER_CHECK_INTERVAL_MS);
 
         HudSessionManager.getInstance(this).initialize();
 
@@ -100,6 +107,13 @@ public class HudConnectionService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        if (!mForegroundReady) {
+            // Promotion failed in onCreate. Do not initialize the HUD or ask
+            // the system to restart a service that cannot go foreground.
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        checkNotificationListener();
         HudSessionManager.getInstance(this).initialize();
         // Sticky: if the process is killed (memory pressure, OEM battery
         // management), the system restarts the service and the HUD link
@@ -122,6 +136,7 @@ public class HudConnectionService extends Service {
     @Override
     public void onDestroy() {
         sRunning = false;
+        mListenerHandler.removeCallbacks(mListenerCheck);
         if (mIdleClock != null) {
             mIdleClock.stop();
             mIdleClock = null;
@@ -138,6 +153,37 @@ public class HudConnectionService extends Service {
     @Override
     public IBinder onBind(Intent intent) {
         return null;
+    }
+
+    /**
+     * One listener health check. Grant gone: post the tappable alert, so
+     * navigation does not fail in silence. Grant ON but the binding is dead:
+     * requestRebind() forces a fresh bind, the automatic form of the manual
+     * off/on toggle. The probe tests the real binding, not a cached flag.
+     * The 45 s timer keeps this far from a rebind storm.
+     */
+    private void checkNotificationListener() {
+        if (!isNotificationListenerEnabled(this)) {
+            maybeAlertNotificationAccessLost(this);
+            return;
+        }
+        if (!NotificationMonitor.isListenerHealthy()) {
+            Log.i(TAG, "Notification listener unhealthy; requestRebind");
+            requestListenerRebind(this, "service check");
+        }
+    }
+
+    static void requestListenerRebind(Context context, String source) {
+        try {
+            NotificationListenerService.requestRebind(
+                    new ComponentName(context, NotificationMonitor.class));
+            HealthState.rebindRequested(SystemClock.elapsedRealtime(),
+                    "requested by " + source);
+        } catch (RuntimeException exception) {
+            HealthState.rebindRequested(SystemClock.elapsedRealtime(),
+                    "request failed");
+            Log.w(TAG, "Listener rebind request failed", exception);
+        }
     }
 
     private Notification createNotification() {
