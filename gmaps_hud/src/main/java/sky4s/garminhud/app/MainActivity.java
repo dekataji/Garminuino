@@ -33,6 +33,7 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
+import android.os.Looper;
 import android.provider.Settings;
 import android.service.notification.NotificationListenerService;
 import android.text.TextUtils;
@@ -60,6 +61,8 @@ import androidx.core.view.WindowInsetsCompat;
 import com.google.android.material.navigation.NavigationView;
 
 import java.io.File;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import androidx.appcompat.app.ActionBar;
 import androidx.appcompat.app.ActionBarDrawerToggle;
@@ -147,6 +150,7 @@ public class MainActivity extends AppCompatActivity {
     TextView mNavigationDiagnosticsStatus;
     Button mExportDiagnosticsButton;
     Button mClearDiagnosticsButton;
+    Button mHealthButton;
 
     //appearance
     SwitchCompat mDarkModeAutoSwitch;
@@ -856,6 +860,11 @@ public class MainActivity extends AppCompatActivity {
         mNavigationDiagnosticsStatus = findViewById(R.id.textNavigationDiagnosticsStatus);
         mExportDiagnosticsButton = findViewById(R.id.buttonExportDiagnostics);
         mClearDiagnosticsButton = findViewById(R.id.buttonClearDiagnostics);
+        mHealthButton = findViewById(R.id.buttonHealth);
+        if (mHealthButton != null) {
+            mHealthButton.setOnClickListener(view ->
+                    startActivity(new Intent(this, HealthActivity.class)));
+        }
 
         mDarkModeAutoSwitch = findViewById(R.id.switchDarkModeAuto);
         mDarkModeManualSwitch = findViewById(R.id.switchDarkModeMan);
@@ -990,22 +999,38 @@ public class MainActivity extends AppCompatActivity {
             mDensity = metrics.densityDpi;
             mDisplay = getWindowManager().getDefaultDisplay();
 
+            final int generation;
+            synchronized (mCaptureLock) {
+                generation = ++mCaptureGeneration;
+                mCaptureClosed = false;
+            }
             ScreenRecorderService.start(this, resultCode, data, projection -> runOnUiThread(() -> {
+                if (generation != mCaptureGeneration || mCaptureClosed) {
+                    if (projection != null) {
+                        try {
+                            projection.stop();
+                        } catch (RuntimeException ignored) {
+                        }
+                    }
+                    return;
+                }
                 if (projection == null) {
                     handleProjectionStartFailure(null);
                     return;
                 }
                 try {
-                    sMediaProjection = projection;
-                    // Android 14+ requires the callback to be registered before the first
-                    // createVirtualDisplay() call. Doing this afterwards throws on current
-                    // Samsung/Android releases and used to terminate the activity.
-                    sMediaProjection.registerCallback(
-                            new MediaProjectionStopCallback(), mProjectionHandler);
-                    createVirtualDisplay();
-                    mOrientationChangeCallback = new OrientationChangeCallback(this);
-                    if (mOrientationChangeCallback.canDetectOrientation()) {
-                        mOrientationChangeCallback.enable();
+                    synchronized (mCaptureLock) {
+                        sMediaProjection = projection;
+                        // Android 14+ requires the callback before createVirtualDisplay().
+                        mProjectionStopCallback = new MediaProjectionStopCallback(generation);
+                        sMediaProjection.registerCallback(
+                                mProjectionStopCallback, mProjectionHandler);
+                        createVirtualDisplayLocked(generation);
+                        HealthState.screenAnalysisRunning(true);
+                        mOrientationChangeCallback = new OrientationChangeCallback(this, generation);
+                        if (mOrientationChangeCallback.canDetectOrientation()) {
+                            mOrientationChangeCallback.enable();
+                        }
                     }
                 } catch (RuntimeException exception) {
                     handleProjectionStartFailure(exception);
@@ -1019,15 +1044,6 @@ public class MainActivity extends AppCompatActivity {
             Log.e("ScreenCapture", "Could not start screen analysis", exception);
         } else {
             Log.e("ScreenCapture", "MediaProjectionManager returned no projection");
-        }
-        if (mVirtualDisplay != null) {
-            mVirtualDisplay.release();
-            mVirtualDisplay = null;
-        }
-        if (mImageReader != null) {
-            mImageReader.setOnImageAvailableListener(null, null);
-            mImageReader.close();
-            mImageReader = null;
         }
         if (mTrafficAndLaneSwitch != null) {
             mTrafficAndLaneSwitch.setChecked(false);
@@ -1059,6 +1075,13 @@ public class MainActivity extends AppCompatActivity {
         sky4s.garminhud.app.detect.ScreenDetector.release(this);
         if (mProjectionThread != null) {
             mProjectionThread.quitSafely();
+            try {
+                mProjectionThread.join(500L);
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+            }
+            mProjectionThread = null;
+            mProjectionHandler = null;
         }
 
         unregisterReceiver(mMsgReceiver);
@@ -1095,16 +1118,24 @@ public class MainActivity extends AppCompatActivity {
         log("isEnabledNLS = " + mIsNLSEnabled);
         if (!mIsNLSEnabled) {
             showConfirmDialog();
-        } else if (!NotificationMonitor.isListenerConnected()) {
+        } else if (!NotificationMonitor.isListenerHealthy()) {
             // Grant is ON but the listener is not bound (killed app, stale
             // binding): force a fresh bind. This is the same thing the
             // manual off/on toggle does, done automatically on every launch.
-            NotificationListenerService.requestRebind(
-                    new ComponentName(this, NotificationMonitor.class));
+            HudConnectionService.requestListenerRebind(this, "app open");
         }
         // Usage access may have been granted in system settings; refresh the button.
         if (mGrantUsageAccessButton != null && mAutoStartMapsOpenSwitch != null) {
             updateUsageAccessButton();
+        }
+        if (getIntent() != null && getIntent().getBooleanExtra("open_diagnostics", false)) {
+            getIntent().removeExtra("open_diagnostics");
+            View export = findViewById(R.id.buttonExportDiagnostics);
+            if (export != null) {
+                export.post(() -> export.requestRectangleOnScreen(
+                        new android.graphics.Rect(0, 0, export.getWidth(), export.getHeight()),
+                        true));
+            }
         }
     }
 
@@ -1589,6 +1620,10 @@ public class MainActivity extends AppCompatActivity {
     public int mHeight;
     private int mRotation;
     private OrientationChangeCallback mOrientationChangeCallback;
+    private MediaProjectionStopCallback mProjectionStopCallback;
+    private final Object mCaptureLock = new Object();
+    private volatile int mCaptureGeneration;
+    private volatile boolean mCaptureClosed = true;
     public int mGpsSpeed = 0;
 
     private static final int SCREENCAP_REQUEST_CODE = 100;
@@ -1600,19 +1635,27 @@ public class MainActivity extends AppCompatActivity {
     private static MediaProjection sMediaProjection;
 
     private class OrientationChangeCallback extends OrientationEventListener {
-        OrientationChangeCallback(Context context) {
+        private final int generation;
+
+        OrientationChangeCallback(Context context, int generation) {
             super(context);
+            this.generation = generation;
         }
 
         @Override
         public void onOrientationChanged(int orientation) {
+            if (generation != mCaptureGeneration || mCaptureClosed || mDisplay == null) {
+                return;
+            }
             final int rotation = mDisplay.getRotation();
             if (rotation != mRotation) {
                 mRotation = rotation;
                 try {
-                    // Android 14+ allows createVirtualDisplay only once per consent. Resize the
-                    // existing display and replace its Surface instead of reusing consent.
-                    resizeVirtualDisplay();
+                    synchronized (mCaptureLock) {
+                        if (generation == mCaptureGeneration && !mCaptureClosed) {
+                            resizeVirtualDisplayLocked(generation);
+                        }
+                    }
                 } catch (Exception e) {
                     e.printStackTrace();
                 }
@@ -1621,28 +1664,73 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private class MediaProjectionStopCallback extends MediaProjection.Callback {
+        private final int generation;
+
+        MediaProjectionStopCallback(int generation) {
+            this.generation = generation;
+        }
+
         @Override
         public void onStop() {
             Log.e("ScreenCapture", "stopping projection.");
-            mProjectionHandler.post(() -> {
-                if (mVirtualDisplay != null) mVirtualDisplay.release();
-                mVirtualDisplay = null;
-                if (mImageReader != null) {
-                    mImageReader.setOnImageAvailableListener(null, null);
-                    mImageReader.close();
-                    mImageReader = null;
-                }
-                if (mOrientationChangeCallback != null) mOrientationChangeCallback.disable();
-                if (sMediaProjection != null) {
-                    sMediaProjection.unregisterCallback(MediaProjectionStopCallback.this);
-                    sMediaProjection = null;
-                }
+            Handler handler = mProjectionHandler;
+            if (handler == null) {
+                releaseCaptureResources(generation, false);
+                return;
+            }
+            handler.post(() -> {
+                releaseCaptureResources(generation, false);
                 runOnUiThread(() -> {
                     if (mTrafficAndLaneSwitch != null && mTrafficAndLaneSwitch.isChecked()) {
                         mTrafficAndLaneSwitch.setChecked(false);
                     }
                 });
             });
+        }
+    }
+
+    private void releaseCaptureResources(int generation, boolean stopProjection) {
+        synchronized (mCaptureLock) {
+            if (generation != mCaptureGeneration) {
+                return;
+            }
+            mCaptureClosed = true;
+            HealthState.screenAnalysisRunning(false);
+            if (mOrientationChangeCallback != null) {
+                mOrientationChangeCallback.disable();
+                mOrientationChangeCallback = null;
+            }
+            if (mVirtualDisplay != null) {
+                try {
+                    mVirtualDisplay.release();
+                } catch (RuntimeException ignored) {
+                }
+                mVirtualDisplay = null;
+            }
+            if (mImageReader != null) {
+                try {
+                    mImageReader.setOnImageAvailableListener(null, null);
+                    mImageReader.close();
+                } catch (RuntimeException ignored) {
+                }
+                mImageReader = null;
+            }
+            if (sMediaProjection != null) {
+                if (mProjectionStopCallback != null) {
+                    try {
+                        sMediaProjection.unregisterCallback(mProjectionStopCallback);
+                    } catch (RuntimeException ignored) {
+                    }
+                    mProjectionStopCallback = null;
+                }
+                if (stopProjection) {
+                    try {
+                        sMediaProjection.stop();
+                    } catch (RuntimeException ignored) {
+                    }
+                }
+                sMediaProjection = null;
+            }
         }
     }
 
@@ -1661,14 +1749,19 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void refreshProjectionAfterScreenOn() {
-        if (mProjectionHandler == null) return;
-        mProjectionHandler.postDelayed(() -> {
-            if (sMediaProjection == null || mVirtualDisplay == null) return;
+        Handler handler = mProjectionHandler;
+        if (handler == null) return;
+        final int generation = mCaptureGeneration;
+        handler.postDelayed(() -> {
+            if (generation != mCaptureGeneration || mCaptureClosed
+                    || sMediaProjection == null || mVirtualDisplay == null) return;
             try {
                 mImageDetectListener.requestFullRefresh();
-                // Some devices stop delivering ImageReader frames while the display is off.
-                // Replacing only the Surface keeps the same Android 14 projection consent.
-                resizeVirtualDisplay();
+                synchronized (mCaptureLock) {
+                    if (generation == mCaptureGeneration && !mCaptureClosed) {
+                        resizeVirtualDisplayLocked(generation);
+                    }
+                }
                 Log.i("ScreenCapture", "Screen-on capture surface refreshed");
             } catch (RuntimeException exception) {
                 Log.w("ScreenCapture", "Could not refresh capture after screen-on", exception);
@@ -1677,24 +1770,52 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void stopProjection() {
-        Runnable stop = () -> {
-            if (sMediaProjection != null) {
-                sMediaProjection.stop();
-                sMediaProjection = null;
+        final int generation = mCaptureGeneration;
+        synchronized (mCaptureLock) {
+            mCaptureClosed = true;
+            if (mOrientationChangeCallback != null) {
+                mOrientationChangeCallback.disable();
             }
-            stopService(new Intent(this, ScreenRecorderService.class));
-        };
-        if (mProjectionHandler != null) {
-            mProjectionHandler.post(stop);
-        } else {
-            stop.run();
         }
+        Handler handler = mProjectionHandler;
+        if (handler == null || Looper.myLooper() == handler.getLooper()) {
+            releaseCaptureResources(generation, true);
+        } else {
+            CountDownLatch done = new CountDownLatch(1);
+            boolean posted = handler.post(() -> {
+                try {
+                    releaseCaptureResources(generation, true);
+                } finally {
+                    done.countDown();
+                }
+            });
+            if (posted) {
+                try {
+                    // Bounded wait: teardown is deterministic, but a stuck
+                    // detector cannot hold the UI thread forever.
+                    done.await(700L, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException exception) {
+                    Thread.currentThread().interrupt();
+                }
+            } else {
+                releaseCaptureResources(generation, true);
+            }
+        }
+        synchronized (mCaptureLock) {
+            if (generation == mCaptureGeneration) {
+                mCaptureGeneration++;
+            }
+        }
+        stopService(new Intent(this, ScreenRecorderService.class));
     }
 
     /****************************************** Factoring Virtual Display creation ****************/
     private ImageDetectListener mImageDetectListener;
 
-    private void createVirtualDisplay() {
+    private void createVirtualDisplayLocked(int generation) {
+        if (generation != mCaptureGeneration || mCaptureClosed || sMediaProjection == null) {
+            return;
+        }
         DisplayMetrics dm = new DisplayMetrics();
         getWindowManager().getDefaultDisplay().getMetrics(dm);
         mWidth = dm.widthPixels;
@@ -1706,8 +1827,9 @@ public class MainActivity extends AppCompatActivity {
         mImageReader.setOnImageAvailableListener(mImageDetectListener, mProjectionHandler);
     }
 
-    private void resizeVirtualDisplay() {
-        if (mVirtualDisplay == null) return;
+    private void resizeVirtualDisplayLocked(int generation) {
+        if (generation != mCaptureGeneration || mCaptureClosed
+                || mVirtualDisplay == null || sMediaProjection == null) return;
 
         DisplayMetrics dm = new DisplayMetrics();
         getWindowManager().getDefaultDisplay().getMetrics(dm);
