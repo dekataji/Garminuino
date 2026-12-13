@@ -5,6 +5,15 @@ final class TurnBlink {
     static final float THRESHOLD_METRES = 100f;
     static final long ON_MS = 700L;
     static final long OFF_MS = 300L;
+    // Traffic stops can make notifications sparse, so the limit is generous.
+    // It still stops a blink that runs on a dead or frozen navigation feed.
+    static final long FRESH_MS = 60_000L;
+    static final long RETRY_OFF_MS = 200L;
+    static final long RETRY_ON_MS = 150L;
+
+    static boolean isFresh(long lastUpdateMs, long nowMs) {
+        return lastUpdateMs > 0L && nowMs - lastUpdateMs <= FRESH_MS;
+    }
 
     private TurnBlink() {
     }
