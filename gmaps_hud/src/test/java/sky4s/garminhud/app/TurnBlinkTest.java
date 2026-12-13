@@ -32,6 +32,14 @@ public class TurnBlinkTest {
     }
 
     @Test
+    public void freshnessNeedsARecentNavigationUpdate() {
+        assertFalse(TurnBlink.isFresh(0L, 100_000L));
+        assertTrue(TurnBlink.isFresh(100_000L, 100_000L));
+        assertTrue(TurnBlink.isFresh(100_000L, 100_000L + TurnBlink.FRESH_MS));
+        assertFalse(TurnBlink.isFresh(100_000L, 100_001L + TurnBlink.FRESH_MS));
+    }
+
+    @Test
     public void requiresManeuverAndNoRerouting() {
         assertFalse(TurnBlink.shouldBlink("50", "m", false, false));
         assertFalse(TurnBlink.shouldBlink("50", "m", true, true));
