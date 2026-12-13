@@ -41,7 +41,6 @@ public final class FontTest {
             return false;
         }
         String g = GROUPS[index];
-        hud.setAlphabet(g.charAt(0), g.charAt(1), g.charAt(2), g.charAt(3));
-        return true;
+        return hud.setAlphabet(g.charAt(0), g.charAt(1), g.charAt(2), g.charAt(3));
     }
 }
