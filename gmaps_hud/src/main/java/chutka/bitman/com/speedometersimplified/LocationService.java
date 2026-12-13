@@ -17,6 +17,7 @@ import android.location.Location;
 import android.os.Binder;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -34,6 +35,7 @@ import com.google.android.gms.location.LocationResult;
 import com.google.android.gms.location.LocationServices;
 import com.google.android.gms.location.Priority;
 
+import sky4s.garminhud.app.HealthState;
 import sky4s.garminhud.app.HudSessionManager;
 import sky4s.garminhud.app.HudNavigationState;
 import sky4s.garminhud.app.MainActivity;
@@ -58,6 +60,10 @@ public class LocationService extends Service {
     private boolean mOverspeedAlert = true;
     private int mOverspeedThresholdKmh = 5;
     private boolean mSpeedCameraAlerts = true;
+    // Camera icon state last written to the HUD. The icon changes rarely, so
+    // it must not spend a low-priority packet slot on every GPS callback.
+    private Boolean mLastCameraIcon;
+    private long mLastCameraIconSentAtMs;
 
     // Speed display unit: 0 = km/h, 1 = mph, 2 = m/s. Overspeed logic always
     // runs in km/h; only the HUD display value is converted.
@@ -99,7 +105,12 @@ public class LocationService extends Service {
         @Override
         public void onLocationResult(@NonNull LocationResult result) {
             Location location = result.getLastLocation();
-            if (location == null || !location.hasSpeed()) {
+            if (location == null) {
+                return;
+            }
+            HealthState.gpsFix(SystemClock.elapsedRealtime(),
+                    location.hasSpeed() ? location.getSpeed() * 3.6 : -1.0);
+            if (!location.hasSpeed()) {
                 return;
             }
 
@@ -156,7 +167,17 @@ public class LocationService extends Service {
             } else {
                 hud.setSpeed(roundedSpeed, true);
             }
-            hud.setCameraIcon(mSpeedCameraAlerts && HudNavigationState.isFreshSpeedCameraAhead());
+            boolean cameraIcon = mSpeedCameraAlerts
+                    && HudNavigationState.isFreshSpeedCameraAhead();
+            long nowMs = System.currentTimeMillis();
+            // Send on change, then reassert each 10 s for the HUD timeout.
+            if (mLastCameraIcon == null || mLastCameraIcon != cameraIcon
+                    || nowMs - mLastCameraIconSentAtMs >= 10_000L) {
+                if (hud.setCameraIcon(cameraIcon)) {
+                    mLastCameraIcon = cameraIcon;
+                    mLastCameraIconSentAtMs = nowMs;
+                }
+            }
             sendSpeedToVisibleActivity(roundedSpeed);
         }
     };
@@ -203,6 +224,7 @@ public class LocationService extends Service {
             stopSelfResult(startId);
             return START_NOT_STICKY;
         }
+        HealthState.gpsServiceRunning(true);
         startLocationUpdates();
         return START_NOT_STICKY;
     }
@@ -210,12 +232,14 @@ public class LocationService extends Service {
     @Nullable
     @Override
     public IBinder onBind(Intent intent) {
+        HealthState.gpsServiceRunning(true);
         startLocationUpdates();
         return mBinder;
     }
 
     @Override
     public void onDestroy() {
+        HealthState.gpsServiceRunning(false);
         try {
             unregisterReceiver(mPrefsReceiver);
         } catch (IllegalArgumentException ignored) {
