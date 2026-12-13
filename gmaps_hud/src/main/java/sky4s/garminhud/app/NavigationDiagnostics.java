@@ -33,14 +33,17 @@ import java.io.OutputStreamWriter;
 import java.lang.reflect.Array;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Date;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
 import java.util.TimeZone;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.ZipEntry;
@@ -65,24 +68,68 @@ public final class NavigationDiagnostics {
             NotificationMonitor.AUTOMAPA_PACKAGE_NAME
     ));
 
-    private static final ExecutorService WRITER = Executors.newSingleThreadExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "navigation-diagnostics");
-        thread.setDaemon(true);
-        return thread;
-    });
+    private static final ArrayBlockingQueue<Runnable> WRITER_QUEUE =
+            new ArrayBlockingQueue<>(DiagnosticsPolicy.WRITER_QUEUE_CAPACITY);
+    private static final ExecutorService WRITER = new ThreadPoolExecutor(
+            1, 1, 0L, TimeUnit.MILLISECONDS, WRITER_QUEUE,
+            runnable -> {
+                Thread thread = new Thread(runnable, "navigation-diagnostics");
+                thread.setDaemon(true);
+                return thread;
+            },
+            new ThreadPoolExecutor.AbortPolicy());
     private static final AtomicLong SEQUENCE = new AtomicLong();
+    private static final AtomicLong DROPPED = new AtomicLong();
+    private static final AtomicLong EVENTS = new AtomicLong();
     private static final Object FILE_LOCK = new Object();
     private static File sSessionDirectory;
+    private static volatile Boolean sEnabledCache;
+    private static int sIconsThisSession;
+
+    /** Never blocks navigation. A full queue drops the new diagnostic event. */
+    private static boolean enqueue(Runnable task) {
+        if (!DiagnosticsPolicy.shouldAccept(WRITER_QUEUE.size())) {
+            DROPPED.incrementAndGet();
+            return false;
+        }
+        try {
+            WRITER.execute(task);
+            return true;
+        } catch (RuntimeException exception) {
+            DROPPED.incrementAndGet();
+            return false;
+        }
+    }
 
     private NavigationDiagnostics() {
     }
 
+    public static long getEventCount() {
+        return EVENTS.get();
+    }
+
+    public static long getDroppedCount() {
+        return DROPPED.get();
+    }
+
+    public static int getWriterQueueDepth() {
+        return WRITER_QUEUE.size();
+    }
+
     public static boolean isEnabled(Context context) {
+        Boolean cached = sEnabledCache;
+        if (cached != null) {
+            return cached;
+        }
         SharedPreferences preferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        return preferences.getBoolean(context.getString(R.string.option_navigation_diagnostics), false);
+        boolean enabled = preferences.getBoolean(
+                context.getString(R.string.option_navigation_diagnostics), false);
+        sEnabledCache = enabled;
+        return enabled;
     }
 
     public static void setEnabled(Context context, boolean enabled) {
+        sEnabledCache = enabled;
         if (enabled) {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                     .edit()
@@ -91,7 +138,9 @@ public final class NavigationDiagnostics {
             startNewSession(context);
             recordLifecycle(context, "diagnostics_enabled");
         } else {
+            sEnabledCache = true;
             recordLifecycle(context, "diagnostics_disabled");
+            sEnabledCache = false;
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                     .edit()
                     .putBoolean(context.getString(R.string.option_navigation_diagnostics), false)
@@ -101,7 +150,7 @@ public final class NavigationDiagnostics {
 
     public static void startNewSession(Context context) {
         Context appContext = context.getApplicationContext();
-        WRITER.execute(() -> {
+        enqueue(() -> {
             synchronized (FILE_LOCK) {
                 sSessionDirectory = null;
                 try {
@@ -118,7 +167,7 @@ public final class NavigationDiagnostics {
             return;
         }
         Context appContext = context.getApplicationContext();
-        WRITER.execute(() -> {
+        enqueue(() -> {
             try {
                 JSONObject object = baseEvent(event);
                 synchronized (FILE_LOCK) {
@@ -132,16 +181,82 @@ public final class NavigationDiagnostics {
 
     public static void recordNotification(Context context, String event,
                                           StatusBarNotification statusBarNotification) {
+        recordNotification(context, event, statusBarNotification, System.currentTimeMillis());
+    }
+
+    public static void recordNotification(Context context, String event,
+                                          StatusBarNotification statusBarNotification,
+                                          long receivedAtMs) {
         if (!isEnabled(context) || statusBarNotification == null
                 || !SUPPORTED_PACKAGES.contains(statusBarNotification.getPackageName())) {
             return;
         }
         Context appContext = context.getApplicationContext();
-        WRITER.execute(() -> writeNotification(appContext, event, statusBarNotification));
+        enqueue(() -> writeNotification(appContext, event, statusBarNotification, receivedAtMs));
+    }
+
+    /** Timing only. No notification text or route data. */
+    public static void recordTiming(Context context, String event, String source,
+                                    long receivedAtMs, long queuedAtMs,
+                                    long parseStartMs, long parseEndMs) {
+        if (!isEnabled(context)) {
+            return;
+        }
+        Context appContext = context.getApplicationContext();
+        enqueue(() -> {
+            try {
+                JSONObject object = baseEvent(event);
+                object.put("source", source);
+                object.put("receivedAtMs", receivedAtMs);
+                object.put("queuedAtMs", queuedAtMs);
+                object.put("parseStartMs", parseStartMs);
+                object.put("parseEndMs", parseEndMs);
+                object.put("queueWaitMs", Math.max(0L, parseStartMs - queuedAtMs));
+                object.put("parseMs", Math.max(0L, parseEndMs - parseStartMs));
+                object.put("droppedEvents", DROPPED.get());
+                synchronized (FILE_LOCK) {
+                    appendEvent(ensureSessionDirectory(appContext), object);
+                }
+            } catch (IOException | JSONException exception) {
+                Log.e(TAG, "Cannot store diagnostic timing event", exception);
+            }
+        });
+    }
+
+    /** HUD packet decision and socket-write timing. No payload bytes. */
+    public static void recordPacket(Context context, String key, String priority,
+                                    long queuedAtMs, long decisionAtMs, long writeDoneAtMs,
+                                    boolean sent, String reason) {
+        if (context == null || !isEnabled(context)) {
+            return;
+        }
+        Context appContext = context.getApplicationContext();
+        enqueue(() -> {
+            try {
+                JSONObject object = baseEvent("hud_packet");
+                object.put("key", key);
+                object.put("priority", priority);
+                object.put("queuedAtMs", queuedAtMs);
+                object.put("decisionAtMs", decisionAtMs);
+                object.put("writeDoneAtMs", writeDoneAtMs);
+                object.put("queueWaitMs", Math.max(0L, decisionAtMs - queuedAtMs));
+                object.put("writeMs", writeDoneAtMs > 0L
+                        ? Math.max(0L, writeDoneAtMs - decisionAtMs) : 0L);
+                object.put("sent", sent);
+                object.put("reason", reason);
+                object.put("droppedEvents", DROPPED.get());
+                synchronized (FILE_LOCK) {
+                    appendEvent(ensureSessionDirectory(appContext), object);
+                }
+            } catch (IOException | JSONException exception) {
+                Log.e(TAG, "Cannot store diagnostic packet event", exception);
+            }
+        });
     }
 
     private static void writeNotification(Context context, String event,
-                                          StatusBarNotification statusBarNotification) {
+                                          StatusBarNotification statusBarNotification,
+                                          long receivedAtMs) {
         try {
             long sequence = SEQUENCE.incrementAndGet();
             JSONObject root = baseEvent(event);
@@ -152,6 +267,8 @@ public final class NavigationDiagnostics {
             root.put("id", statusBarNotification.getId());
             root.put("tag", valueOrNull(statusBarNotification.getTag()));
             root.put("postTime", statusBarNotification.getPostTime());
+            root.put("receivedAtMs", receivedAtMs);
+            root.put("deliveryDelayMs", Math.max(0L, receivedAtMs - statusBarNotification.getPostTime()));
             root.put("groupKey", valueOrNull(statusBarNotification.getGroupKey()));
             root.put("overrideGroupKey", valueOrNull(statusBarNotification.getOverrideGroupKey()));
             root.put("ongoing", statusBarNotification.isOngoing());
@@ -344,6 +461,10 @@ public final class NavigationDiagnostics {
             result.put(key, JSONObject.NULL);
             return;
         }
+        if (sIconsThisSession >= DiagnosticsPolicy.MAX_ICONS_PER_SESSION) {
+            result.put(key, typedFallback(icon, "icon cap reached"));
+            return;
+        }
         try {
             Drawable drawable = icon.loadDrawable(context);
             if (drawable == null) {
@@ -365,6 +486,7 @@ public final class NavigationDiagnostics {
                 bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream);
             }
             bitmap.recycle();
+            sIconsThisSession++;
             result.put(key, "icons/" + fileName);
         } catch (Exception exception) {
             result.put(key, typedFallback(icon, "save failed: " + exception.getClass().getSimpleName()));
@@ -398,7 +520,10 @@ public final class NavigationDiagnostics {
             throw new IOException("Cannot create diagnostic session");
         }
         sSessionDirectory = session;
+        sIconsThisSession = 0;
+        EVENTS.set(0L);
         writeMetadata(context, session);
+        pruneSessions(context);
         return session;
     }
 
@@ -437,21 +562,80 @@ public final class NavigationDiagnostics {
 
     private static void appendEvent(File sessionDirectory, JSONObject object) throws IOException {
         File eventsFile = new File(sessionDirectory, "events.jsonl");
+        if (eventsFile.length() >= DiagnosticsPolicy.MAX_SESSION_BYTES) {
+            DROPPED.incrementAndGet();
+            return;
+        }
         try (BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(
                 new FileOutputStream(eventsFile, true), StandardCharsets.UTF_8))) {
             writer.write(object.toString());
             writer.newLine();
+            EVENTS.incrementAndGet();
+        }
+    }
+
+    private static List<DiagnosticsPolicy.SessionInfo> sessionInfos(File[] sessions) {
+        List<DiagnosticsPolicy.SessionInfo> infos = new ArrayList<>();
+        for (File session : sessions) {
+            infos.add(new DiagnosticsPolicy.SessionInfo(
+                    session.getName(), session.lastModified(), directoryBytes(session),
+                    sSessionDirectory != null
+                            && session.getName().equals(sSessionDirectory.getName())));
+        }
+        return infos;
+    }
+
+    private static long directoryBytes(File file) {
+        if (file.isFile()) {
+            return file.length();
+        }
+        long total = 0L;
+        File[] children = file.listFiles();
+        if (children != null) {
+            for (File child : children) {
+                total += directoryBytes(child);
+            }
+        }
+        return total;
+    }
+
+    private static void pruneSessions(Context context) {
+        File root = diagnosticsRoot(context);
+        File[] sessions = root.listFiles(File::isDirectory);
+        if (sessions == null) {
+            return;
+        }
+        List<String> prune = DiagnosticsPolicy.sessionsToPrune(
+                sessionInfos(sessions), System.currentTimeMillis());
+        for (File session : sessions) {
+            if (prune.contains(session.getName())) {
+                try {
+                    deleteChildren(session);
+                    session.delete();
+                } catch (IOException exception) {
+                    Log.w(TAG, "Cannot prune diagnostic session " + session.getName(), exception);
+                }
+            }
         }
     }
 
     public static File createExportArchive(Context context) throws IOException {
         awaitPendingWrites();
         synchronized (FILE_LOCK) {
+            pruneSessions(context);
             File source = diagnosticsRoot(context);
-            File[] sessions = source.listFiles(File::isDirectory);
-            if (sessions == null || sessions.length == 0) {
+            File[] allSessions = source.listFiles(File::isDirectory);
+            if (allSessions == null || allSessions.length == 0) {
                 return null;
             }
+            List<String> exportNames = DiagnosticsPolicy.sessionsToExport(sessionInfos(allSessions));
+            List<File> sessionList = new ArrayList<>();
+            for (File session : allSessions) {
+                if (exportNames.contains(session.getName())) {
+                    sessionList.add(session);
+                }
+            }
+            File[] sessions = sessionList.toArray(new File[0]);
             File exportDirectory = new File(context.getCacheDir(), EXPORT_DIR);
             if (!exportDirectory.exists() && !exportDirectory.mkdirs()) {
                 throw new IOException("Cannot create export directory");
@@ -519,11 +703,24 @@ public final class NavigationDiagnostics {
     }
 
     private static void awaitPendingWrites() throws IOException {
-        try {
-            WRITER.submit(() -> { }).get(15, TimeUnit.SECONDS);
-        } catch (Exception exception) {
-            throw new IOException("Timed out while flushing diagnostic data", exception);
+        long deadline = System.currentTimeMillis() + 15_000L;
+        while (System.currentTimeMillis() < deadline) {
+            try {
+                WRITER.submit(() -> { }).get(15, TimeUnit.SECONDS);
+                return;
+            } catch (Exception exception) {
+                if (WRITER_QUEUE.isEmpty()) {
+                    throw new IOException("Timed out while flushing diagnostic data", exception);
+                }
+                try {
+                    Thread.sleep(50L);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted while flushing diagnostic data", interrupted);
+                }
+            }
         }
+        throw new IOException("Timed out while flushing diagnostic data");
     }
 
     private static File diagnosticsRoot(Context context) {
