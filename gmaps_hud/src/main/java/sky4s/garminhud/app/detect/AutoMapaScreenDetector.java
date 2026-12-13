@@ -133,9 +133,10 @@ public final class AutoMapaScreenDetector extends ScreenDetector {
         if (stableLimit) {
             int gpsSpeed = Math.max(0, activity.mGpsSpeed);
             HudNavigationState.setAutoMapaSpeedLimit(speedLimit);
-            currentHud.setSpeedWarning(gpsSpeed, speedLimit, gpsSpeed > speedLimit, true, true);
+            boolean speedSent = currentHud.setSpeedWarning(
+                    gpsSpeed, speedLimit, gpsSpeed > speedLimit, true, true);
             Log.i(TAG, "OCR speed limit=" + speedLimit + " gps=" + gpsSpeed
-                    + " sent=" + currentHud.getSendResult());
+                    + " sent=" + speedSent);
         }
 
         Integer durationMinutes = parseDurationMinutes(remainingTime.toString());
@@ -161,12 +162,13 @@ public final class AutoMapaScreenDetector extends ScreenDetector {
 
         boolean showEta = activity.getPreferences(Context.MODE_PRIVATE).getBoolean(
                 activity.getString(R.string.option_show_eta), false);
+        boolean timeSent = false;
         if (showEta && arrival != null) {
-            currentHud.setRemainTime(arrival[0], arrival[1], false);
+            timeSent = currentHud.setRemainTime(arrival[0], arrival[1], false);
         } else if (durationMinutes != null) {
-            currentHud.setRemainTime(durationMinutes / 60, durationMinutes % 60, false);
+            timeSent = currentHud.setRemainTime(
+                    durationMinutes / 60, durationMinutes % 60, false);
         }
-        boolean timeSent = currentHud.getSendResult();
         if (timeSent) {
             lastTripSummarySent = summaryKey;
             lastTripSummarySentAt = now;
@@ -340,8 +342,7 @@ public final class AutoMapaScreenDetector extends ScreenDetector {
         if (!changed && now - lastLaneSentAt < refreshInterval) return;
 
         HUDInterface currentHud = HudSessionManager.getInstance(activity).getHud();
-        currentHud.setLanes(arrow, outline);
-        boolean sent = currentHud.getSendResult();
+        boolean sent = currentHud.setLanes(arrow, outline);
         Log.i(TAG, "Lane tiles=" + detectedTiles + " arrow=0x"
                 + Integer.toHexString(arrow) + " outline=0x" + Integer.toHexString(outline)
                 + " sent=" + sent);
