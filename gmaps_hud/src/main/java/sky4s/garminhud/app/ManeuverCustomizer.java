@@ -148,25 +148,31 @@ public final class ManeuverCustomizer {
     }
 
     /**
-     * Applies the override for a maneuver to the HUD. Returns true when an
-     * override was applied (caller should skip the default mapping).
+     * Applies the override for a maneuver to the HUD. Returns the direction
+     * packet result only. Text and lane results must not hide a lost arrow.
+     * With {@code directionOnly}, text and lanes are not resent: a blink ON
+     * frame costs one packet, not three.
      */
-    public static boolean applyOverride(Context context, String maneuver, HUDInterface hud) {
+    public static boolean applyOverride(Context context, String maneuver, HUDInterface hud,
+                                        boolean directionOnly) {
         Override ov = getOverride(context, maneuver);
         if (ov == null || hud == null) {
             return false;
         }
-        hud.setDirection(ov.angle, ov.type, eOutAngle.AsDirection);
+        boolean directionSent = hud.setDirection(ov.angle, ov.type, eOutAngle.AsDirection);
+        if (directionOnly) {
+            return directionSent;
+        }
         char[] t = new char[]{0, 0, 0, 0};
         if (ov.text != null) {
             for (int i = 0; i < Math.min(4, ov.text.length()); i++) {
                 t[i] = ov.text.charAt(i);
             }
         }
-        hud.setAlphabet(t[0], t[1], t[2], t[3]);
-        if (ov.laneMask >= 0) {
-            hud.setLanes((char) ov.laneMask, (char) 0);
-        }
-        return true;
+        boolean textSent = hud.setAlphabet(t[0], t[1], t[2], t[3]);
+        boolean laneSent = ov.laneMask < 0 || hud.setLanes((char) ov.laneMask, (char) 0);
+        // Full override is cached only when every field landed. A dropped
+        // text or lane packet repeats on the next update or arrow retry.
+        return directionSent && textSent && laneSent;
     }
 }
