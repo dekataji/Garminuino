@@ -43,94 +43,111 @@ public class DummyHUD extends HUDAdapter {
     }
 
     @Override
-    public boolean getSendResult() {
-        // Nothing is ever sent through the dummy.
+    public boolean setTime(int nH, int nM, boolean bFlag, boolean bTraffic, boolean bColon, boolean bH) {
+        log("Time: " + nH + (bColon ? ":" : " ") + nM + (bH ? "h" : "") + " Flag" + bFlag + " Traffic" + bTraffic);
         return false;
     }
 
     @Override
-    public void setTime(int nH, int nM, boolean bFlag, boolean bTraffic, boolean bColon, boolean bH) {
-        log("Time: " + nH + (bColon ? ":" : " ") + nM + (bH ? "h" : "") + " Flag" + bFlag + " Traffic" + bTraffic);
-    }
-
-    @Override
-    public final void setRemainTime(int nH, int nM, boolean bTraffic) {
+    public final boolean setRemainTime(int nH, int nM, boolean bTraffic) {
         log("Time: " + nH + ":" + nM + " " + bTraffic);
+        return false;
     }
 
     @Override
-    public void clearTime() {
+    public boolean clearTime() {
         log("Clear Time");
+        return false;
     }
 
     @Override
-    public void setDistance(float nDist, eUnits unit) {
+    public boolean setDistance(float nDist, eUnits unit) {
         log("Distance: " + nDist + " " + unit);
+        return false;
     }
 
     @Override
-    public void clearDistance() {
+    public boolean clearDistance() {
         log("Clear Distance");
+        return false;
     }
 
     @Override
-    public void setRemainingDistance(float nDist, eUnits unit) {
+    public boolean setRemainingDistance(float nDist, eUnits unit) {
         log("Remaining distance: " + nDist + " " + unit);
+        return false;
     }
 
     @Override
-    public void clearRemainingDistance() {
+    public boolean clearRemainingDistance() {
         log("Clear Remaining Distance");
+        return false;
     }
 
     @Override
-    public void setAlphabet(char a, char b, char c, char d) {
+    public boolean setAlphabet(char a, char b, char c, char d) {
         log("SetAlphabet: " + a + " " + b + " " + c + " " + d);
+        return false;
     }
 
     @Override
-    public void setDirection(eOutAngle nDir, eOutType nType, eOutAngle nRoundaboutOut) {
+    public boolean setDirection(eOutAngle nDir, eOutType nType, eOutAngle nRoundaboutOut) {
         log("SetDirection: " + nDir + ", " + nType + ", " + nRoundaboutOut);
+        return false;
     }
 
     @Override
-    public void setLanes(char nArrow, char nOutline) {
+    public boolean blankDirectionForBlink() {
+        log("BlankDirectionForBlink");
+        return false;
+    }
+
+    @Override
+    public boolean setLanes(char nArrow, char nOutline) {
         log("SetLanes: " + nArrow + ", " + nOutline);
+        return false;
     }
 
     @Override
-    public void setSpeed(int nSpeed, boolean bIcon) {
+    public boolean setSpeed(int nSpeed, boolean bIcon) {
         log("Speed: " + nSpeed + " " + bIcon);
+        return false;
     }
 
     @Override
-    public void setSpeedWarning(int nSpeed, int nLimit, boolean bSpeeding, boolean bIcon, boolean bSlash) {
+    public boolean setSpeedWarning(int nSpeed, int nLimit, boolean bSpeeding, boolean bIcon, boolean bSlash) {
         log("Speed: " + nSpeed + " / " + nLimit + " " + bSpeeding + " " + bIcon + " " + bSlash);
+        return false;
     }
 
     @Override
-    public void clearSpeedAndWarning() {
+    public boolean clearSpeedAndWarning() {
         log("Clear Speed & Warning");
+        return false;
     }
 
     @Override
-    public void setCameraIcon(boolean visible) {
+    public boolean setCameraIcon(boolean visible) {
         log("SetCameraIcon: visible: " + visible);
+        return false;
     }
 
     @Override
-    public void setGpsLabel(boolean visible) {
+    public boolean setGpsLabel(boolean visible) {
         log("SetGpsLabel: visible: " + visible);
+        return false;
     }
 
     @Override
-    public void setAutoBrightness() {
+    public boolean setAutoBrightness() {
         log("SetAutoBrightness");
+        return false;
     }
 
     @Override
-    public void setBrightness(int brightness) {
+    public boolean setBrightness(int brightness) {
         log("SetBrightness: " + brightness);
+        return false;
     }
 
     @Override
