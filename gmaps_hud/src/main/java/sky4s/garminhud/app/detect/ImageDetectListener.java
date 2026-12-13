@@ -5,6 +5,7 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.media.Image;
 import android.media.ImageReader;
+import android.os.SystemClock;
 import android.util.Log;
 
 import java.io.File;
@@ -16,6 +17,7 @@ import java.io.OutputStream;
 import java.nio.ByteBuffer;
 
 import sky4s.garminhud.ImageUtils;
+import sky4s.garminhud.app.HealthState;
 import sky4s.garminhud.app.MainActivity;
 import sky4s.garminhud.app.NotificationMonitor;
 import sky4s.garminhud.app.R;
@@ -26,6 +28,7 @@ public class ImageDetectListener implements ImageReader.OnImageAvailableListener
     private static final boolean STORE_FULL_SCREENSHOTS = false;
     private GmapsScreenDetector gmapsDetector;
     private final AutoMapaScreenDetector autoMapaDetector;
+    private volatile boolean closed;
 
     public ImageDetectListener(MainActivity activity) {
         gmapsDetector = new GmapsScreenDetector(activity);
@@ -47,6 +50,9 @@ public class ImageDetectListener implements ImageReader.OnImageAvailableListener
 
     @Override
     public void onImageAvailable(ImageReader reader) {
+        if (closed || reader == null || activity == null) {
+            return;
+        }
         Image image = null;
         FileOutputStream fos = null;
         Bitmap bitmap = null;
@@ -61,6 +67,7 @@ public class ImageDetectListener implements ImageReader.OnImageAvailableListener
 
                 if (do_detection) {
                     lastUpdateTime = currentTime;
+                    HealthState.screenFrame(SystemClock.elapsedRealtime());
                     Image.Plane[] planes = image.getPlanes();
                     ByteBuffer buffer = planes[0].getBuffer();
                     int pixelStride = planes[0].getPixelStride();
@@ -98,9 +105,11 @@ public class ImageDetectListener implements ImageReader.OnImageAvailableListener
                     String sourcePackage = NotificationMonitor.getActiveNavigationPackage();
                     if (NotificationMonitor.AUTOMAPA_PACKAGE_NAME.equals(sourcePackage)) {
                         autoMapaDetector.screenDetection(bitmap);
+                        HealthState.detectionSuccess(SystemClock.elapsedRealtime());
                     } else if (NotificationMonitor.GOOGLE_MAPS_PACKAGE_NAME.equals(sourcePackage)
                             || NotificationMonitor.GOOGLE_MAPS_GO_PACKAGE_NAME.equals(sourcePackage)) {
                         gmapsDetector.screenDetection(bitmap);
+                        HealthState.detectionSuccess(SystemClock.elapsedRealtime());
                     }
                 }
             }
@@ -127,10 +136,14 @@ public class ImageDetectListener implements ImageReader.OnImageAvailableListener
     }
 
     public void close() {
+        closed = true;
         autoMapaDetector.close();
     }
 
     public void requestFullRefresh() {
+        if (closed) {
+            return;
+        }
         lastUpdateTime = 0L;
         autoMapaDetector.requestFullRefresh();
     }
