@@ -7,13 +7,20 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import android.widget.Toast;
+
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import app.akexorcist.bluetotohspp.library.BluetoothSPP;
 import app.akexorcist.bluetotohspp.library.BluetoothState;
 import app.akexorcist.bluetotohspp.library.DeviceList;
+import sky4s.garminhud.app.HealthState;
 import sky4s.garminhud.app.MainActivity;
+import sky4s.garminhud.app.NavigationDiagnostics;
 import sky4s.garminhud.app.R;
 import sky4s.garminhud.eOutAngle;
 import sky4s.garminhud.eOutType;
@@ -30,23 +37,51 @@ public class GarminHUD extends HUDAdapter {
     private static final String TAG = GarminHUD.class.getSimpleName();
     private static final boolean DEBUG = false;
 
-    private static final int MAX_UPDATES_PER_SECOND = 6;
     private Context mContext;
-    private int mUpdateCount = 0;
-    private long mLastUpdateClearTime = System.currentTimeMillis();
+    private final HudPacketBudget mPacketBudget =
+            new HudPacketBudget(System.currentTimeMillis());
     private BluetoothSPP mBt;
-    private ConnectionCallback mConnectionCallback;
-    private boolean mConnected = false;
-    private boolean mSendResult = false;
+    private volatile ConnectionCallback mConnectionCallback;
+    private volatile boolean mConnected = false;
     private static final long RECONNECT_DELAY_MS = 3_000L;
     private final Handler mReconnectHandler = new Handler(Looper.getMainLooper());
-    private boolean mDisconnectRequested;
+    private volatile boolean mDisconnectRequested;
     private final Runnable mReconnectRunnable = this::attemptReconnect;
+
+    // One writer thread owns every socket write. Callers get a direct result,
+    // but the wait is bounded so a hung Bluetooth link cannot hold the main
+    // thread. Pending low/normal packets coalesce by command key.
+    private final HudWriterQueue<PacketTask> mWriterQueue = new HudWriterQueue<>(24);
+    private final Thread mWriterThread = new Thread(this::writerLoop, "hud-writer");
+
+    private static final class PacketTask {
+        final byte[] packet;
+        final HudPacketBudget.Priority priority;
+        final String key;
+        final long queuedAtMs = System.currentTimeMillis();
+        final CountDownLatch done = new CountDownLatch(1);
+        volatile boolean started;
+        volatile boolean cancelled;
+        volatile boolean result;
+
+        PacketTask(byte[] packet, HudPacketBudget.Priority priority, String key) {
+            this.packet = packet;
+            this.priority = priority;
+            this.key = key;
+        }
+
+        void complete(boolean sent) {
+            result = sent;
+            done.countDown();
+        }
+    }
     //===========================================================================================
 
     public GarminHUD(Context context) {
         if (DEBUG) Log.d(TAG, "Creating GarmingHUD instance");
         mContext = context;
+        mWriterThread.setDaemon(true);
+        mWriterThread.start();
         mBt = new BluetoothSPP(mContext);
         mBt.setBluetoothConnectionListener(mBluetoothConnectionListener);
         mBt.setAutoConnectionListener(mAutoConnectionListener);
@@ -132,25 +167,22 @@ public class GarminHUD extends HUDAdapter {
         }
     }
 
+    public int getWriterQueueDepth() {
+        return mWriterQueue.size();
+    }
+
+    public int getWriterQueueCapacity() {
+        return 24;
+    }
+
     @Override
     public int getMaxUpdatesPerSecond() {
-        return MAX_UPDATES_PER_SECOND;
+        return HudPacketBudget.MAX_UPDATES_PER_SECOND;
     }
 
     @Override
     public boolean isUpdatable() {
-        final long now = System.currentTimeMillis();
-        final long interval = now - mLastUpdateClearTime;
-        if (interval > 1000) {
-            mLastUpdateClearTime = now;
-            mUpdateCount = 0;
-        }
-
-        final boolean updatable = mUpdateCount < MAX_UPDATES_PER_SECOND;
-        if (!updatable) {
-            mSendResult = false;
-        }
-        return updatable;
+        return mPacketBudget.isUpdatable(System.currentTimeMillis());
     }
 
     private char toDigit(int n) {
@@ -161,82 +193,126 @@ public class GarminHUD extends HUDAdapter {
             return (char) n;
     }
 
-    private boolean sendPacket(char[] pBuf, int length) {
-        if (!isUpdatable() || null == mBt) {
-            return false;
-        }
-        mUpdateCount++;
-        if (MainActivity.IGNORE_BT_DEVICE) {
-            return true;
-        }
+    private boolean sendPacket(char[] pBuf, int length,
+                               HudPacketBudget.Priority priority, String key) {
         byte[] packet = new byte[length];
         for (int x = 0; x < length; x++) {
             packet[x] = (byte) pBuf[x];
         }
-
-        if (!mConnected) {
-            // Not linked: BluetoothSPP would silently drop the bytes. Report the
-            // truth so callers' retry logic (NotificationMonitor) can act on it.
+        PacketTask task = new PacketTask(packet, priority, key);
+        HudWriterQueue.Offer<PacketTask> offer =
+                mWriterQueue.offer(task, priorityRank(priority), key);
+        if (offer.evicted != null) {
+            HealthState.packetCoalesced(SystemClock.elapsedRealtime());
+            offer.evicted.complete(false);
+        }
+        if (offer.result == HudWriterQueue.OfferResult.DROPPED_FULL
+                || offer.result == HudWriterQueue.OfferResult.DROPPED_LOWER_PRIORITY) {
+            HealthState.queueDrop(SystemClock.elapsedRealtime());
+            NavigationDiagnostics.recordPacket(mContext, key, priority.name(),
+                    task.queuedAtMs, System.currentTimeMillis(), 0L, false, "queue_drop");
             return false;
         }
-        if (mBt.isServiceAvailable()) {
-            //judge service exist to avoid => app.akexorcist.bluetotohspp.library.BluetoothService.getState()' on a null object reference
-            if (DEBUG) Log.d(TAG, "sendPacket: sending packet over BT");
-            return mBt.send(packet, false);
+        long timeoutMs = priority == HudPacketBudget.Priority.NAVIGATION ? 1000L
+                : priority == HudPacketBudget.Priority.BLINK_OFF ? 300L : 250L;
+        try {
+            if (task.done.await(timeoutMs, TimeUnit.MILLISECONDS)) {
+                return task.result;
+            }
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
         }
+        task.cancelled = true;
+        mWriterQueue.remove(task);
+        HealthState.writeTimeout(SystemClock.elapsedRealtime());
         return false;
     }
 
-    @Override
-    public boolean getSendResult() {
-        return mSendResult;
+    private static int priorityRank(HudPacketBudget.Priority priority) {
+        switch (priority) {
+            case NAVIGATION:
+                return 3;
+            case BLINK_OFF:
+                return 2;
+            case NORMAL:
+                return 1;
+            case LOW:
+            default:
+                return 0;
+        }
     }
 
-    private synchronized void sendToHud(char[] pBuf) {
-        int nLen = pBuf.length;
-
-        char[] sendBuf = new char[255];
-        char len = 0;
-        int stuffingCount = 0;
-
-        sendBuf[len++] = 0x10;
-        sendBuf[len++] = 0x7b;
-        sendBuf[len++] = (char) (nLen + 6);
-        if (nLen == 0xa) {
-            sendBuf[len++] = 0x10;
-            stuffingCount++;
-        }
-        sendBuf[len++] = (char) nLen;
-        sendBuf[len++] = 0x00;
-        sendBuf[len++] = 0x00;
-        sendBuf[len++] = 0x00;
-        sendBuf[len++] = 0x55;
-        sendBuf[len++] = 0x15;
-
-        for (char c : pBuf) {
-            sendBuf[len++] = c;
-            if (c == 0x10) {
-                //Escape LF
-                sendBuf[len++] = 0x10;
-                stuffingCount++;
+    private void writerLoop() {
+        while (true) {
+            PacketTask task;
+            try {
+                HudWriterQueue.Entry<PacketTask> entry = mWriterQueue.take();
+                if (entry == null) {
+                    return;
+                }
+                task = entry.value;
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+                return;
             }
+            if (task.cancelled) {
+                task.complete(false);
+                continue;
+            }
+            task.started = true;
+            long decisionAtMs = System.currentTimeMillis();
+            boolean sent = false;
+            String reason = "sent";
+            if (mBt == null) {
+                reason = "no_bluetooth";
+            } else if (!mPacketBudget.canSend(task.priority, decisionAtMs)) {
+                reason = "budget_drop";
+            } else if (MainActivity.IGNORE_BT_DEVICE) {
+                mPacketBudget.recordSuccess(decisionAtMs);
+                sent = true;
+            } else if (!mConnected || !mBt.isServiceAvailable()) {
+                reason = "disconnected";
+            } else {
+                if (DEBUG) Log.d(TAG, "sendPacket: sending packet over BT");
+                sent = mBt.send(task.packet, false);
+                if (sent) {
+                    mPacketBudget.recordSuccess(decisionAtMs);
+                } else {
+                    reason = "write_failed";
+                }
+            }
+            long writeDoneAtMs = System.currentTimeMillis();
+            long elapsedMs = SystemClock.elapsedRealtime();
+            if (sent) {
+                HealthState.packetSent(
+                        task.priority == HudPacketBudget.Priority.NAVIGATION, elapsedMs);
+            } else if ("budget_drop".equals(reason)) {
+                HealthState.budgetDrop(elapsedMs);
+            } else {
+                HealthState.writeFailure(reason, elapsedMs);
+            }
+            NavigationDiagnostics.recordPacket(mContext, task.key, task.priority.name(),
+                    task.queuedAtMs, decisionAtMs, writeDoneAtMs, sent, reason);
+            task.complete(sent);
         }
+    }
 
-        int nCrc = 0;
-        for (int i = 1; i < len; i++) {
-            nCrc += sendBuf[i];
+    private void failPendingPackets() {
+        List<PacketTask> pending = mWriterQueue.drain();
+        for (PacketTask task : pending) {
+            HealthState.queueDrop(SystemClock.elapsedRealtime());
+            task.cancelled = true;
+            task.complete(false);
         }
-        nCrc -= stuffingCount * 0x10;
+    }
 
-        sendBuf[len++] = (char) ((-nCrc) & 0xff);
-        sendBuf[len++] = 0x10;
-        sendBuf[len++] = 0x03;
-
-        mSendResult = sendPacket(sendBuf, len);
+    private boolean sendToHud(char[] pBuf, HudPacketBudget.Priority priority, String key) {
+        char[] packet = HudPacketFramer.frame(pBuf);
+        return sendPacket(packet, packet.length, priority, key);
     }
 
     @Override
-    public void setTime(int nH, int nM, boolean bFlag, boolean bTraffic, boolean bColon, boolean bH) {
+    public boolean setTime(int nH, int nM, boolean bFlag, boolean bTraffic, boolean bColon, boolean bH) {
         if (DEBUG) Log.d(TAG, "setTime: nH: " + nH +
                 ", nM: " + nM +
                 ", bFlag: " + bFlag +
@@ -250,11 +326,11 @@ public class GarminHUD extends HUDAdapter {
                 toDigit(nM / 10), toDigit(nM), //minute
                 bH ? (char) 0xff : (char) 0x00, // post-fix 'h'
                 bFlag ? (char) 0xff : (char) 0x00};
-        sendToHud(arr);
+        return sendToHud(arr, HudPacketBudget.Priority.NORMAL, "time");
     }
 
     @Override
-    public void setRemainTime(int nH, int nM, boolean bTraffic) {
+    public boolean setRemainTime(int nH, int nM, boolean bTraffic) {
         final boolean bH = false;
         final boolean bFlag = true;
 
@@ -269,11 +345,11 @@ public class GarminHUD extends HUDAdapter {
                 toDigit(nM), //minute _n
                 bH ? (char) 0xff : (char) 0x00, // post-fix 'h'
                 bFlag ? (char) 0xff : (char) 0x00};
-        sendToHud(arr);
+        return sendToHud(arr, HudPacketBudget.Priority.NORMAL, "time");
     }
 
     @Override
-    public void clearTime() {
+    public boolean clearTime() {
         // Same 9-element layout as setTime(); a shorter packet shifts the fields.
         char[] arr = {(char) 0x05,
                 0x00,
@@ -282,11 +358,11 @@ public class GarminHUD extends HUDAdapter {
                 0, 0,
                 0x00,
                 0x00};
-        sendToHud(arr);
+        return sendToHud(arr, HudPacketBudget.Priority.NORMAL, "time");
     }
 
     @Override
-    public void setDistance(float nDist, eUnits unit) {
+    public boolean setDistance(float nDist, eUnits unit) {
         int distance = (int) nDist;
         boolean hasDecimal = ((eUnits.Kilometres == unit) || (eUnits.Miles == unit)) && nDist < 10;
         if (hasDecimal) {
@@ -310,30 +386,29 @@ public class GarminHUD extends HUDAdapter {
             arr[3] = 0xa;
         }
 
-        sendToHud(arr);
+        return sendToHud(arr, HudPacketBudget.Priority.NAVIGATION, "distance");
     }
 
     @Override
-    public void clearDistance() {
+    public boolean clearDistance() {
         char[] arr = {(char) 0x03, 0x0, 0x0, 0x0, 0x00, 0, 0};
-        sendToHud(arr);
+        return sendToHud(arr, HudPacketBudget.Priority.NAVIGATION, "distance");
     }
 
     @Override
-    public void setRemainingDistance(float nDist, eUnits unit) {
-        // Not supported by the HUD protocol. Record honestly that nothing was
-        // sent instead of leaving the previous packet's result in place.
-        mSendResult = false;
+    public boolean setRemainingDistance(float nDist, eUnits unit) {
+        // Not supported by the HUD protocol.
+        return false;
     }
 
     @Override
-    public void clearRemainingDistance() {
+    public boolean clearRemainingDistance() {
         // Not supported; see setRemainingDistance.
-        mSendResult = false;
+        return false;
     }
 
     @Override
-    public void setAlphabet(char a, char b, char c, char d) {
+    public boolean setAlphabet(char a, char b, char c, char d) {
         eUnits unit = eUnits.None;
         final boolean bDecimal = false;
         final boolean bLeadingZero = false;
@@ -351,7 +426,7 @@ public class GarminHUD extends HUDAdapter {
                 }
             }
         }
-        sendToHud(arr);
+        return sendToHud(arr, HudPacketBudget.Priority.NORMAL, "alphabet");
     }
 
     /*
@@ -401,7 +476,20 @@ public class GarminHUD extends HUDAdapter {
      * @param nRoundaboutOut 圓環out
      */
     @Override
-    public void setDirection(final eOutAngle nDir, final eOutType nType, final eOutAngle nRoundaboutOut) {
+    public boolean setDirection(final eOutAngle nDir, final eOutType nType, final eOutAngle nRoundaboutOut) {
+        return sendDirection(nDir, nType, nRoundaboutOut, HudPacketBudget.Priority.NAVIGATION);
+    }
+
+    @Override
+    public boolean blankDirectionForBlink() {
+        // The OFF frame must yield to the arrow ON frame and the distance.
+        return sendDirection(eOutAngle.AsDirection, eOutType.ArrowOnly,
+                eOutAngle.AsDirection, HudPacketBudget.Priority.BLINK_OFF);
+    }
+
+    private boolean sendDirection(final eOutAngle nDir, final eOutType nType,
+                                  final eOutAngle nRoundaboutOut,
+                                  HudPacketBudget.Priority priority) {
         if (DEBUG) Log.d(TAG, "setDirection: nDir: " + nDir +
                 ", nType: " + nType +
                 ", nRoundaboutOut: " + nRoundaboutOut);
@@ -410,17 +498,17 @@ public class GarminHUD extends HUDAdapter {
                 (nType == eOutType.RightRoundabout || nType == eOutType.LeftRoundabout) ?
                         ((char) ((nRoundaboutOut == eOutAngle.AsDirection) ? nDir.value : nRoundaboutOut.value)) : (char) 0x00,
                 (nDir == eOutAngle.LeftDown || nDir == eOutAngle.RightDown) ? (char) 0x00 : (char) nDir.value};
-        sendToHud(arr);
+        return sendToHud(arr, priority, "direction");
     }
 
     @Override
-    public void setLanes(char nArrow, char nOutline) {
+    public boolean setLanes(char nArrow, char nOutline) {
         char[] arr = {0x02, nOutline, nArrow};
-        sendToHud(arr);
+        return sendToHud(arr, HudPacketBudget.Priority.NORMAL, "lanes");
     }
 
     @Override
-    public void setSpeed(int nSpeed, boolean bIcon) {
+    public boolean setSpeed(int nSpeed, boolean bIcon) {
         final boolean bSlash = false;
         final boolean bSpeeding = false;
 
@@ -440,69 +528,51 @@ public class GarminHUD extends HUDAdapter {
                 hundredsDigit, tensDigit, onesDigit, bSpeeding ? (char) 0xff : (char) 0x00,
                 bIcon ? (char) 0xff : (char) 0x00};
 
-        sendToHud(arr);
+        return sendToHud(arr, HudPacketBudget.Priority.LOW, "speed");
     }
 
     @Override
-    public void setSpeedWarning(int nSpeed, int nLimit, boolean bSpeeding, boolean bIcon, boolean bSlash) {
+    public boolean setSpeedWarning(int nSpeed, int nLimit, boolean bSpeeding, boolean bIcon, boolean bSlash) {
         char[] arr = {(char) 0x06,
                 (char) ((nSpeed / 100) % 10), toDigit(nSpeed / 10), toDigit(nSpeed), bSlash ? (char) 0xff : (char) 0x00,
                 (char) ((nLimit / 100) % 10), toDigit(nLimit / 10), toDigit(nLimit), bSpeeding ? (char) 0xff : (char) 0x00,
                 bIcon ? (char) 0xff : (char) 0x00};
 
-        sendToHud(arr);
+        return sendToHud(arr, HudPacketBudget.Priority.LOW, "speed");
     }
 
     @Override
-    public void clearSpeedAndWarning() {
+    public boolean clearSpeedAndWarning() {
         char[] arr = {(char) 0x06,
                 (char) 0x00, (char) 0x00, (char) 0x00, (char) 0x00,
                 (char) 0x00, (char) 0x00, (char) 0x00, (char) 0x00,
                 (char) 0x00};
-        sendToHud(arr);
+        return sendToHud(arr, HudPacketBudget.Priority.LOW, "speed");
     }
 
     @Override
-    public void setCameraIcon(boolean visible) {
+    public boolean setCameraIcon(boolean visible) {
         char[] arr = {0x04, (char) (visible ? 1 : 0)};
-        sendToHud(arr);
+        return sendToHud(arr, HudPacketBudget.Priority.LOW, "camera");
     }
 
     @Override
-    public void setGpsLabel(boolean visible) {
+    public boolean setGpsLabel(boolean visible) {
         char[] arr = {0x07, (char) (visible ? 1 : 0)};
-        sendToHud(arr);
+        return sendToHud(arr, HudPacketBudget.Priority.LOW, "gps");
     }
 
     @Override
-    public void setAutoBrightness() {
+    public boolean setAutoBrightness() {
         char[] autoBrightnessCommand = {0x10, 0x7B, 0x0E, 0x08, 0x00, 0x00, 0x00, 0x56, 0x15, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x10, 0x03};
-        mSendResult = sendPacket(autoBrightnessCommand, autoBrightnessCommand.length);
+        return sendPacket(autoBrightnessCommand, autoBrightnessCommand.length,
+                HudPacketBudget.Priority.LOW, "brightness");
     }
 
     @Override
-    public void setBrightness(int brightness) {
-        char[] sendBuf = new char[8];
-        int len = 0;
-        int stuffing_count = 0;
-
-        sendBuf[len++] = 0x10;
-        sendBuf[len++] = 0x0f;
-        sendBuf[len++] = 0x02;
-        sendBuf[len++] = (char) brightness;
-        sendBuf[len++] = 0x00;
-
-        int nCrc = 0;
-        for (int i = 1; i < len; i++) {
-            nCrc += sendBuf[i];
-        }
-        nCrc -= stuffing_count * 0x10;
-
-        sendBuf[len++] = (char) ((-(int) nCrc) & 0xff);
-        sendBuf[len++] = 0x10;
-        sendBuf[len++] = 0x03;
-
-        mSendResult = sendPacket(sendBuf, sendBuf.length);
+    public boolean setBrightness(int brightness) {
+        char[] packet = HudPacketFramer.brightnessFrame(brightness);
+        return sendPacket(packet, packet.length, HudPacketBudget.Priority.LOW, "brightness");
     }
 
     @Override
@@ -511,7 +581,7 @@ public class GarminHUD extends HUDAdapter {
         boolean wasConnected = mConnected;
         mDisconnectRequested = true;
         mConnected = false;
-        mSendResult = false;
+        failPendingPackets();
         mReconnectHandler.removeCallbacks(mReconnectRunnable);
         mBt.stopAutoConnect();
         mBt.stopService();
@@ -549,6 +619,7 @@ public class GarminHUD extends HUDAdapter {
         if (address == null) {
             String name = getBindName();
             if (name != null) {
+                HealthState.reconnectAttempt(SystemClock.elapsedRealtime());
                 mBt.autoConnect(name);
                 // autoConnect() never calls back when no paired device matches
                 // the name; keep a fallback attempt scheduled. attemptReconnect()
@@ -564,7 +635,8 @@ public class GarminHUD extends HUDAdapter {
                 mBt.setupService();
                 mBt.startService(BluetoothState.DEVICE_OTHER);
             }
-            Log.i(TAG, "Reconnecting to saved HUD " + address);
+            HealthState.reconnectAttempt(SystemClock.elapsedRealtime());
+            Log.i(TAG, "Reconnecting to saved HUD");
             mBt.connect(address);
         } catch (RuntimeException exception) {
             Log.w(TAG, "HUD reconnect attempt failed", exception);
@@ -634,6 +706,7 @@ public class GarminHUD extends HUDAdapter {
 
         private void disconnectBluetooth(ConnectionCallback.ConnectionState state) {
             mConnected = false;
+            failPendingPackets();
             if (mConnectionCallback != null) {
                 mConnectionCallback.onConnectionStateChange(state);
             }
