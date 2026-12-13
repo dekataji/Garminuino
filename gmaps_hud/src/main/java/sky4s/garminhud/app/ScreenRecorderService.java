@@ -30,11 +30,16 @@ public class ScreenRecorderService extends Service {
     }
 
     private static ProjectionCallback sPendingCallback;
+    private static int sPendingGeneration;
     private MediaProjection mMediaProjection;
+    private int mGeneration;
 
     public static void start(
             Context context, int resultCode, Intent resultData, ProjectionCallback callback) {
-        sPendingCallback = callback;
+        synchronized (ScreenRecorderService.class) {
+            sPendingCallback = callback;
+            sPendingGeneration++;
+        }
         Intent serviceIntent = new Intent(context, ScreenRecorderService.class)
                 .putExtra(EXTRA_RESULT_CODE, resultCode)
                 .putExtra(EXTRA_RESULT_DATA, resultData);
@@ -64,11 +69,25 @@ public class ScreenRecorderService extends Service {
             return START_NOT_STICKY;
         }
 
-        ProjectionCallback callback = sPendingCallback;
-        sPendingCallback = null;
+        ProjectionCallback callback;
+        synchronized (ScreenRecorderService.class) {
+            callback = sPendingCallback;
+            sPendingCallback = null;
+            mGeneration = sPendingGeneration;
+        }
+        if (mMediaProjection != null) {
+            try {
+                mMediaProjection.stop();
+            } catch (RuntimeException ignored) {
+            }
+            mMediaProjection = null;
+        }
         try {
             MediaProjectionManager manager =
                     (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+            if (manager == null) {
+                throw new IllegalStateException("MediaProjectionManager unavailable");
+            }
             mMediaProjection = manager.getMediaProjection(
                     intent.getIntExtra(EXTRA_RESULT_CODE, 0), resultData);
             if (callback != null) {
@@ -86,9 +105,16 @@ public class ScreenRecorderService extends Service {
 
     @Override
     public void onDestroy() {
-        sPendingCallback = null;
+        synchronized (ScreenRecorderService.class) {
+            if (sPendingGeneration == mGeneration) {
+                sPendingCallback = null;
+            }
+        }
         if (mMediaProjection != null) {
-            mMediaProjection.stop();
+            try {
+                mMediaProjection.stop();
+            } catch (RuntimeException ignored) {
+            }
             mMediaProjection = null;
         }
         super.onDestroy();
