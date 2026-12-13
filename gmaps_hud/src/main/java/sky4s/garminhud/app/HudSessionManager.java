@@ -6,6 +6,7 @@ import android.bluetooth.BluetoothAdapter;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.os.SystemClock;
 
 import androidx.core.content.ContextCompat;
 
@@ -74,6 +75,18 @@ public final class HudSessionManager {
         return mHud;
     }
 
+    public synchronized int getWriterQueueDepth() {
+        return mHud instanceof GarminHUD ? ((GarminHUD) mHud).getWriterQueueDepth() : 0;
+    }
+
+    public synchronized int getWriterQueueCapacity() {
+        return mHud instanceof GarminHUD ? ((GarminHUD) mHud).getWriterQueueCapacity() : 0;
+    }
+
+    public HUDInterface.ConnectionCallback.ConnectionState getConnectionState() {
+        return mLastState;
+    }
+
     public void addConnectionCallback(HUDInterface.ConnectionCallback callback) {
         if (callback != null) {
             mCallbacks.add(callback);
@@ -128,6 +141,7 @@ public final class HudSessionManager {
 
     private void dispatchConnectionState(HUDInterface.ConnectionCallback.ConnectionState state) {
         mLastState = state;
+        HealthState.bluetoothState(state.name(), SystemClock.elapsedRealtime());
         for (HUDInterface.ConnectionCallback callback : mCallbacks) {
             callback.onConnectionStateChange(state);
         }
