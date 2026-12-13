@@ -5,13 +5,13 @@ import sky4s.garminhud.eOutType;
 
 public abstract class HUDAdapter implements HUDInterface {
     @Override
-    public final void setCurrentTime(int nH, int nM) {
-        setTime(nH, nM, false, false, true, false);
+    public final boolean setCurrentTime(int nH, int nM) {
+        return setTime(nH, nM, false, false, true, false);
     }
 
     @Override
-    public final void setDirection(eOutAngle nDir) {
-        setDirection(nDir, eOutType.Lane, eOutAngle.AsDirection);
+    public final boolean setDirection(eOutAngle nDir) {
+        return setDirection(nDir, eOutType.Lane, eOutAngle.AsDirection);
     }
 
 }
