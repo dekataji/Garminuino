@@ -119,6 +119,7 @@ public class NotificationMonitor extends NotificationListenerService {
     private volatile int mLastTextLaneArrow = -1;
 
     private volatile String mDistanceNum = null;
+    private final DistanceCountdown mDistanceCountdown = new DistanceCountdown();
     private static volatile String mDistanceUnit = null;
     // Written on the parse executor thread, read on the monitor handler
     // thread (ETA cycler, retries, watchdog): volatile for visibility.
@@ -292,6 +293,7 @@ public class NotificationMonitor extends NotificationListenerService {
                 this, mMsgReceiver, intentFilter, ContextCompat.RECEIVER_NOT_EXPORTED);
 
         //========================================================================================
+        HudSessionManager.getInstance(this).addConnectionCallback(mHudReconnectCallback);
         sStaticInstance = this;
         mBlinkThread = new HandlerThread("turn-blink");
         mBlinkThread.start();
@@ -331,6 +333,7 @@ public class NotificationMonitor extends NotificationListenerService {
 
     @Override
     public void onDestroy() {
+        HudSessionManager.getInstance(this).removeConnectionCallback(mHudReconnectCallback);
         mMonitorHandler.removeCallbacks(mStopNavigationSession);
         mMonitorHandler.removeCallbacks(mRetryArrowUpdate);
         mMonitorHandler.removeCallbacks(mRetryDistanceUpdate);
@@ -1136,6 +1139,7 @@ public class NotificationMonitor extends NotificationListenerService {
         HudNavigationState.clearAutoMapaSpeedLimit();
         mSuppressAutoStartUntilNavigationEnds = false;
         stopTurnBlink(false, false);
+        mDistanceCountdown.reset();
         stopNextTurnPreview();
         stopEtaCycler();
         stopNavDisplayWatchdog();
@@ -1374,14 +1378,47 @@ public class NotificationMonitor extends NotificationListenerService {
         return null;
     }
 
+    private static float toMetres(float value, String unit) {
+        if ("km".equals(unit)) return value * 1000f;
+        if ("mi".equals(unit)) return value * 1609.344f;
+        if ("ft".equals(unit)) return value * 0.3048f;
+        return value;
+    }
+
+    // Bluetooth reconnect: the HUD may have lost the frame while the link
+    // was down. Invalidate send caches and resend the full current frame
+    // instead of waiting for the next Maps update.
+    private final HUDInterface.ConnectionCallback mHudReconnectCallback = state -> {
+        if (state != HUDInterface.ConnectionCallback.ConnectionState.CONNECTED) {
+            return;
+        }
+        mMonitorHandler.post(() -> {
+            if (!mIsNavigating || mReroutingActive) {
+                return;
+            }
+            mLastTextLaneOutline = -1;
+            mLastTextLaneArrow = -1;
+            mLastArrivalHours = -1;
+            mLastArrivalMinutes = -1;
+            sHud = HudSessionManager.getInstance(this).getHud();
+            logi("HUD reconnected: restoring navigation frame");
+            updateHudInformation();
+        });
+    };
+
     private void applyParsedNavigationResult(NavigationInstructionParser.Result result,
                                              boolean includesTripSummary) {
         NavigationInstructionParser.Distance distance = result.distanceToTurn;
         if (distance != null) {
+            mDistanceCountdown.record(toMetres(distance.value, distance.unit),
+                    System.currentTimeMillis());
             mDistanceNum = Float.toString(distance.value);
             mDistanceUnit = distance.unit;
         } else {
-            mDistanceNum = "-1";
+            // Maps can drop the distance near the turn. Count down from the
+            // last samples instead of blanking the field.
+            float estimate = mDistanceCountdown.estimate(System.currentTimeMillis());
+            mDistanceNum = estimate >= 0f ? Float.toString(estimate) : "-1";
             mDistanceUnit = "m";
         }
 
